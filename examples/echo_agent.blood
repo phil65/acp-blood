@@ -1,0 +1,239 @@
+/// A small ACP v2 agent that repeats what it is told. It keeps its sessions in memory.
+///
+///     blood build acp.echo.main -o build/echo-agent
+///
+/// Prompts it treats specially: `wait` runs until it is cancelled, and `ask` asks for permission.
+namespace acp.echo
+
+const WORD_NS: u64 = 5_000_000
+
+priv struct Turn { message: acp.MessageId, words: Vec<str>, at: u64 = 0, forever: bool = false, asked: Option<jsonrpc.Id> = .None }
+
+priv struct Session {
+    id: acp.SessionId
+    cwd: acp.AbsolutePath
+    title: Option<str> = .None
+    /// Not closed; only these take prompts.
+    open: bool = true
+    /// Whole messages in order, for replay.
+    history: Vec<acp.SessionUpdate> = Vec.new()
+    /// Prompts by idempotency key.
+    keys: Map<str, acp.MessageId> = Map.new()
+    turns: Vec<Turn> = Vec.new()
+    /// The last time it was used, as a counter.
+    used: u64 = 0
+}
+
+priv struct State { count: u64 = 0, sessions: Vec<Session> = Vec.new() }
+
+priv fn State.fresh(mut s: State, kind: str) -> str { s.count += 1; "$kind-${s.count}" }
+
+priv fn State.find(s: State, id: acp.SessionId) -> u64 fails { jsonrpc.RpcError } {
+    for i in 0..s.sessions.len() { if s.sessions[i].id == id { return i } }
+    fail acp.session_not_found(id)
+}
+
+priv fn invalid(why: str) -> jsonrpc.RpcError { jsonrpc.RpcError.invalid_params(why.clone()) }
+
+priv fn length(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn absolute(p: acp.AbsolutePath) fails { jsonrpc.RpcError } {
+    if !p.value.starts_with("/") { fail invalid("the path must be absolute: ${p.value}") }
+}
+
+priv fn text(s: str) -> acp.ContentBlock { .Text(acp.TextContent { text: s.clone() }) }
+
+priv fn idle(move kind: acp.IdleStateUpdateKind) -> acp.SessionUpdate {
+    .StateUpdate(.Idle(acp.IdleStateUpdate { kind: move kind }))
+}
+
+priv fn running() -> acp.SessionUpdate { .StateUpdate(.Running(acp.RunningStateUpdate {})) }
+
+priv fn State.call(mut s: State, id: jsonrpc.Id, call: acp.AgentCall, mut a: acp.Agent) fails { jsonrpc.RpcError } {
+    match call {
+        .Initialize(_) => {
+            a.reply(id, acp.InitializeResponse {
+                protocol_version: acp.ProtocolVersion { value: acp.VERSION }
+                info: acp.Implementation { name: "blood-echo-agent", version: "0.1.0" }
+                capabilities: acp.AgentCapabilities { session: .Some(acp.SessionCapabilities {
+                    delete: .Some(acp.SessionDeleteCapabilities {})
+                    title: .Some(acp.SessionTitleCapabilities {})
+                }) }
+            })
+        }
+        .New(r) => {
+            absolute(r.cwd)?
+            for m in r.mcp_servers {
+                match m {
+                    .Stdio(x) => absolute(x.command)?
+                    _ => fail invalid("this agent takes only stdio MCP servers")
+                }
+            }
+            let sid = acp.SessionId.new(s.fresh("session"))
+            s.sessions.push(Session { id: sid.clone(), cwd: r.cwd.clone(), used: s.count })
+            a.reply(id, acp.NewSessionResponse { session_id: sid })
+        }
+        .List(r) => {
+            if r.cursor.is_some() { fail invalid("unknown cursor") }
+            if r.cwd is .Some(c) { absolute(c)? }
+            let rows: Vec<acp.SessionInfo> = Vec.new()
+            let order: Vec<(u64, u64)> = Vec.new()
+            for i in 0..s.sessions.len() { order.push((s.sessions[i].used, i)) }
+            order.sort_by { (x: (u64, u64), y: (u64, u64)) -> Ordering => y.0.cmp(x.0) }
+            for o in order {
+                let x = s.sessions[o.1]
+                if r.cwd is .Some(c) && c != x.cwd { continue }
+                rows.push(acp.SessionInfo { session_id: x.id.clone(), cwd: x.cwd.clone(), title: x.title.clone() })
+            }
+            a.reply(id, acp.ListSessionsResponse { sessions: rows })
+        }
+        .Resume(r) => {
+            absolute(r.cwd)?
+            let i = s.find(r.session_id)?
+            s.sessions[i].open = true
+            if r.replay_from is .Some(f) {
+                if !(f is .Start(_)) { fail invalid("unsupported replayFrom") }
+                for u in s.sessions[i].history { a.update(r.session_id, u.clone()) }
+                a.update(r.session_id, .ReplayComplete(acp.ReplayComplete {}))
+            }
+            let title: std.FieldPatch<str> = if s.sessions[i].title is .Some(t) { .Set(t.clone()) } else { .Clear }
+            a.update(r.session_id, .SessionInfoUpdate(acp.SessionInfoUpdate { title: move title }))
+            a.update(r.session_id, if s.sessions[i].turns.len() > 0 { running() } else { idle(.Unspecified) })
+            a.reply(id, acp.ResumeSessionResponse {})
+        }
+        .Close(r) => {
+            // Closing twice, or closing what never was, is fine.
+            if (try s.find(r.session_id)).ok() is .Some(i) {
+                s.cancel(i, mut a)
+                s.sessions[i].open = false
+            }
+            a.reply(id, acp.CloseSessionResponse {})
+        }
+        .Delete(r) => {
+            if (try s.find(r.session_id)).ok() is .Some(i) {
+                s.cancel(i, mut a)
+                let _ = try s.sessions.remove(i)
+            }
+            a.reply(id, acp.DeleteSessionResponse {})
+        }
+        .SetTitle(r) => {
+            let i = s.find(r.session_id)?
+            if r.title.trim().len() == 0 { fail invalid("the title is empty") }
+            s.sessions[i].title = .Some(r.title.clone())
+            a.update(r.session_id, .SessionInfoUpdate(acp.SessionInfoUpdate { title: .Set(r.title.clone()) }))
+            a.reply(id, acp.SetSessionTitleResponse { title: r.title.clone() })
+        }
+        .Prompt(r) => s.prompt(id, r, mut a)?
+        .Ext { method, .. } => fail jsonrpc.RpcError.method_not_found_name(method)
+        _ => fail jsonrpc.RpcError.method_not_found()
+    }
+}
+
+priv fn State.prompt(mut s: State, id: jsonrpc.Id, r: acp.PromptRequest, mut a: acp.Agent) fails { jsonrpc.RpcError } {
+    let i = s.find(r.session_id)?
+    if !s.sessions[i].open { fail acp.session_not_found(r.session_id) }
+    if r.prompt.len() == 0 { fail invalid("the prompt is empty") }
+    let said = ""
+    for b in r.prompt {
+        match b {
+            .Text(t) => said.push(t.text)
+            .ResourceLink(l) => said.push(l.uri)
+            _ => fail invalid("this agent reads only text and resource links")
+        }
+    }
+    if r.idempotency_key is .Some(k) {
+        if k.value.len() == 0 || length(k.value) > 255 { fail invalid("the idempotency key must have 1 to 255 characters") }
+        if s.sessions[i].keys.lookup(k.value) is .Some(m) { a.reply(id, acp.PromptResponse { message_id: m }); return }
+    }
+    let user = acp.MessageId.new(s.fresh("message"))
+    if r.idempotency_key is .Some(k) { s.sessions[i].keys.insert(k.value.clone(), user.clone()) }
+    s.sessions[i].used = s.count
+    a.reply(id, acp.PromptResponse { message_id: user.clone() })
+    let echo: acp.SessionUpdate = .UserMessage(acp.UserMessage { message_id: user, content: .Set(r.prompt.clone()) })
+    s.sessions[i].history.push(echo.clone())
+    a.update(r.session_id, echo)
+    a.update(r.session_id, running())
+    let turn = Turn { message: acp.MessageId.new(s.fresh("message")), words: said.split(" "), forever: said == "wait" }
+    if said == "ask" {
+        turn.asked = .Some(a.request_permission(acp.RequestPermissionRequest {
+            session_id: r.session_id.clone()
+            title: "May I answer?"
+            options: [
+                acp.PermissionOption { option_id: acp.PermissionOptionId.new("yes"), name: "Yes", kind: .AllowOnce }
+                acp.PermissionOption { option_id: acp.PermissionOptionId.new("no"), name: "No", kind: .RejectOnce }
+            ]
+        }))
+    }
+    s.sessions[i].turns.push(turn)
+}
+
+/// Ends every turn of session `i`.
+priv fn State.cancel(mut s: State, i: u64, mut a: acp.Agent) {
+    if s.sessions[i].turns.len() == 0 { return }
+    for t in s.sessions[i].turns {
+        if t.asked is .Some(q) { a.cancel_request(acp.CancelRequestNotification { request_id: q.clone() }) }
+    }
+    s.sessions[i].turns.clear()
+    a.update(s.sessions[i].id, idle(.Cancelled))
+}
+
+/// Says one more word in every turn that can go on.
+priv fn State.step(mut s: State, mut a: acp.Agent) {
+    for i in 0..s.sessions.len() {
+        let session = s.sessions[i].id.clone()
+        let k: u64 = 0
+        while k < s.sessions[i].turns.len() {
+            let t = s.sessions[i].turns[k].clone()
+            if t.forever || t.asked.is_some() { k += 1; continue }
+            if t.at < t.words.len() {
+                let word: str = if t.at == 0 { t.words[0].clone() } else { " ${t.words[t.at]}" }
+                a.update(session, .AgentMessageChunk(acp.ContentChunk { message_id: t.message.clone(), content: text(word) }))
+                s.sessions[i].turns[k].at += 1
+                k += 1
+                continue
+            }
+            s.sessions[i].history.push(.AgentMessage(acp.AgentMessage { message_id: t.message.clone(), content: .Set([text(std.text.join(t.words, " "))]) }))
+            let _ = try s.sessions[i].turns.remove(k)
+            if s.sessions[i].turns.len() == 0 { a.update(session, idle(.EndTurn)) }
+        }
+    }
+}
+
+/// The user's decision about an `ask` turn. Anything but a clear yes is a no.
+priv fn State.answered(mut s: State, r: jsonrpc.Response) {
+    let yes: bool = try {
+        let got = r.decode_result<acp.RequestPermissionResponse>()?
+        got.outcome is .Selected(o) && o.option_id.value == "yes"
+    } catch { jsonrpc.Error { .. } => false }
+    for i in 0..s.sessions.len() {
+        for k in 0..s.sessions[i].turns.len() {
+            if s.sessions[i].turns[k].asked == .Some(r.id.clone()) {
+                s.sessions[i].turns[k].asked = .None
+                s.sessions[i].turns[k].words = [if yes { "allowed" } else { "refused" }]
+            }
+        }
+    }
+}
+
+priv fn State.on(mut s: State, event: acp.AgentEvent, mut a: acp.Agent) {
+    match event {
+        .Call { id, call } => try { s.call(id, call, mut a)? } catch { e => a.reject(id, e) }
+        .Note(n) => if n is .Cancel(c) && (try s.find(c.session_id)).ok() is .Some(i) { s.cancel(i, mut a) }
+        .Reply(r) => s.answered(r)
+        .Wake => s.step(mut a)
+    }
+    for x in s.sessions {
+        for t in x.turns { if !t.forever && t.asked.is_none() { a.wake_after(WORD_NS) } }
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let state = State {}
+        acp.serve(mut state) { mut s, move e, mut a => s.on(e, mut a) }?
+    }
+}

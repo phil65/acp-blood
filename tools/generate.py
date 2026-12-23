@@ -1,0 +1,474 @@
+"""Generate `schema.blood` (types + codecs), `methods.blood` (typed calls)
+and `roundtrip.blood` (codec check) from the ACP v2 schema.
+
+    python3 -I tools/generate.py [--check]
+
+`tools/patch_fields.txt` lists the fields where an omitted key, `null` and a value mean three
+different things (`MaybeUndefined` in the Rust SDK); JSON Schema cannot say that.
+"""
+
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCHEMA = json.loads((ROOT / "schema/schema.unstable.json").read_text())
+META = json.loads((ROOT / "schema/meta.unstable.json").read_text())
+DEFS = SCHEMA["$defs"]
+PATCH = set((ROOT / "tools/patch_fields.txt").read_text().split())
+VALUE = "std.json.Value"
+BAD = "std.json.Bad"
+
+# The JSON-RPC envelopes come from the `jsonrpc` package; the rest are plain JSON.
+SKIP = {f"{s}{k}" for s in ("Agent", "Client", "Proxy") for k in ("Request", "Response", "Notification")}
+SKIP |= {"ExtRequest", "ExtResponse", "ExtNotification"}
+ALIAS = {
+    "RequestId": "jsonrpc.Id",
+    "ExtRequest": VALUE,
+    "ExtResponse": VALUE,
+    "ExtNotification": VALUE,
+    "ProxySuccessorResponse": VALUE,
+    "ErrorData": VALUE,  # its shape depends on the error code, which a decoder here cannot see
+    "MessageMcpResponse": VALUE,  # MCP's own result-or-error payload, passed through
+}
+for name, d in DEFS.items():
+    if set(d) - {"description", "x-side", "x-method"} == {"allOf"}:
+        ALIAS[name] = d["allOf"][0]["$ref"].rsplit("/", 1)[1]
+KEYWORDS = set(
+    "as break const continue copy default defer else enum errdefer extern fail fails false fn for fork from "
+    "if impl in is layer let linear loop match move mut namespace needs priv provide pub race recur region "
+    "requires return scope self service struct test trait true try type unsafe view where while with".split()
+)
+SCOPE = "ElicitationScope"
+
+
+def snake(s: str) -> str:
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s.lstrip("_"))
+    return s.replace("-", "_").lower()
+
+
+def ident(s: str) -> str:
+    s = snake(s)
+    return f"r#{s}" if s in KEYWORDS else s
+
+
+def pascal(s: str) -> str:
+    return "".join(p[:1].upper() + p[1:] for p in re.split(r"[_\-/.$ ]+", s) if p)
+
+
+def q(s: str) -> str:
+    return json.dumps(s).replace("$", "$$")
+
+
+def ref(o: dict) -> str | None:
+    if "$ref" in o:
+        n = o["$ref"].rsplit("/", 1)[1]
+        return ALIAS.get(n, n)
+    if len(o.get("allOf", [])) == 1:
+        return ref(o["allOf"][0])
+    return None
+
+
+def doc(text: str | None, indent: str = "") -> str:
+    if not text:
+        return ""
+    first = text.strip().split("\n\n")[0].replace("\n", " ")
+    return f"{indent}/// {first}\n"
+
+
+def base_type(p: dict) -> tuple[str, bool]:
+    """The Blood type of a property and whether `null` is allowed."""
+    if r := ref(p):
+        return r, False
+    if "anyOf" in p:
+        rest = [v for v in p["anyOf"] if v != {"type": "null"}]
+        assert len(rest) == 1 and len(p["anyOf"]) == 2, p
+        return base_type(rest[0])[0], True
+    t = p.get("type")
+    if t is None:
+        return VALUE, False
+    null = isinstance(t, list)
+    if null:
+        (t,) = [x for x in t if x != "null"]
+    match t:
+        case "string":
+            return "str", null
+        case "boolean":
+            return "bool", null
+        case "number":
+            return "f64", null
+        case "integer":
+            fmt = p.get("format", "int64")
+            return {"uint16": "u16", "uint32": "u32", "uint64": "u64", "int32": "i32", "int64": "i64"}[fmt], null
+        case "array":
+            return f"Vec<{base_type(p['items'])[0]}>", null
+        case "object":
+            extra = p.get("additionalProperties")
+            if isinstance(extra, dict):
+                return f"std.Map<str, {base_type(extra)[0]}>", null
+            return VALUE, null
+    raise AssertionError(p)
+
+
+class Field:
+    def __init__(self, owner: str, key: str, p: dict, required: bool) -> None:
+        self.key, self.name, self.doc = key, ident(key), p.get("description")
+        self.type, null = base_type(p)
+        self.lenient = bool(p.get("x-deserialize-default-on-error"))
+        self.items = bool(p.get("x-deserialize-skip-invalid-items"))
+        self.null_ok = bool(p.get("x-deserialize-default-on-null"))
+        self.required = required
+        if f"{owner}.{key}" in PATCH:
+            self.kind = "patch"
+        elif required and not null:
+            self.kind = "plain"
+        elif self.type.startswith("Vec<") and not null:
+            self.kind = "list"  # omitted and empty mean the same
+        elif p.get("default") == {}:
+            self.kind = "default"
+        else:
+            self.kind = "opt"
+
+    @property
+    def full(self) -> str:
+        return {"patch": f"std.FieldPatch<{self.type}>", "opt": f"Option<{self.type}>"}.get(self.kind, self.type)
+
+    def decl(self) -> str:
+        default = {"patch": " = .Unchanged", "opt": " = .None", "list": " = Vec.new()", "default": f" = {self.type} {{}}"}
+        return f"{doc(self.doc, '    ')}    pub {self.name}: {self.full}{default.get(self.kind, '')}\n"
+
+    @property
+    def local(self) -> str:
+        return "f_" + snake(self.key)
+
+    def init(self) -> str:
+        if self.kind == "plain":
+            return f"        let {self.local}: Option<{self.type}> = .None\n"
+        start = {"patch": ".Unchanged", "opt": ".None", "list": "Vec.new()", "default": f"{self.type} {{}}"}
+        return f"        let {self.local}: {self.full} = {start[self.kind]}\n"
+
+    def read(self) -> str:
+        item = self.type[4:-1] if self.type.startswith("Vec<") else ""
+        strict = f"p.decode<{self.type}>()?"
+        match self.kind:
+            case "patch" if self.items:
+                return f"acp.wire.list_patch<{item}>(p.read_raw()?)"
+            case "patch" if self.lenient:
+                return f"acp.wire.patch<{self.type}>(p.read_raw()?)"
+            case "opt" if self.items:
+                return f"acp.wire.list_opt<{item}>(p.read_raw()?)"
+            case "opt" if self.lenient:
+                return f"acp.wire.opt<{self.type}>(p.read_raw()?)"
+            case "patch" | "opt":
+                return f"p.decode<{self.full}>()?"
+            case "list" if self.items:
+                return f"acp.wire.list<{item}>(p.read_raw()?)"
+            case "list" if self.lenient:
+                return f"acp.wire.opt<{self.type}>(p.read_raw()?) ?? Vec.new()"
+            case "list" if self.null_ok:
+                return f"p.decode<Option<{self.type}>>()? ?? Vec.new()"
+            case "default":
+                return f"acp.wire.opt<{self.type}>(p.read_raw()?) ?? {self.type} {{}}"
+            case "plain" if self.items:
+                return f".Some(acp.wire.list<{item}>(p.read_raw()?))"
+            case "plain" if self.lenient and item:
+                return f".Some(acp.wire.opt<{self.type}>(p.read_raw()?) ?? Vec.new())"
+            case "plain" if self.lenient:
+                raise AssertionError(f"required lenient {self.key}")
+            case "plain":
+                return f".Some({strict})"
+        return strict
+
+    def finish(self) -> tuple[str, str]:
+        if self.kind == "plain":
+            return f"        let .Some(v_{snake(self.key)}) = move {self.local} else {{ fail acp.wire.missing({q(self.key)}) }}\n", f"v_{snake(self.key)}"
+        return "", self.local
+
+    def write(self) -> str:
+        args = f"(mut out, mut at, mut first, {q(self.key)}, x.{self.name})"
+        call = {"patch": "field_patch", "opt": "field_opt"}.get(self.kind, "field")
+        if self.kind == "list":
+            return f"    if x.{self.name}.len() > 0 {{ acp.wire.field{args} }}\n"
+        return f"    acp.wire.{call}{args}\n"
+
+
+def impl(name: str, to_json: str, from_json: str, param: str = "bytes", absent: str | None = None) -> str:
+    absent = absent or f"fail acp.wire.missing({q(name)})"
+    return (
+        f"impl std.Json for {name} {{\n"
+        f"    fn to_json(x: Self, mut out: [u8], mut at: u64) {{\n{to_json}    }}\n"
+        f"    fn from_json(bytes: [u8], mut at: u64) -> {name} fails {{ {BAD} }} {{ std.Json.from_json_at(bytes, mut at, 0)? }}\n"
+        f"    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> {name} fails {{ {BAD} }} {{\n{from_json}    }}\n"
+        f"    fn absent() -> {name} fails {{ {BAD} }} {{ {absent} }}\n"
+        "}\n\n"
+    )
+
+
+OBJECT_TO_JSON = """        let first = true
+        std.json.put(mut out, mut at, "{{")
+        {name}.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}}")
+"""
+PUT = "pub fn {name}.put_fields(x: {name}, mut out: [u8], mut at: u64, mut first: bool) {{\n"
+SPAN = """        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+"""
+
+
+def struct(name: str, d: dict, fields: list[Field], tail: tuple[str, str] | None = None) -> str:
+    """`tail` is a union flattened into the object: (field name, type)."""
+    out = doc(d.get("description")) + f"@derive(std.Eq)\npub struct {name} {{\n"
+    out += "".join(f.decl() for f in fields)
+    if tail:
+        out += f"    pub {tail[0]}: {tail[1]}\n"
+    out += "}\n\n" + PUT.format(name=name)
+    if not fields and not tail:
+        out = out.replace("(x: ", "(_x: ").replace("mut out:", "mut _out:").replace("mut at:", "mut _at:").replace("mut first:", "mut _first:")
+    out += "".join(f.write() for f in fields)
+    if tail:
+        out += f"    {tail[1]}.put_fields(x.{tail[0]}, mut out, mut at, mut first)\n"
+    out += "}\n\n"
+    body = SPAN + "        let p = std.json.Pull.new(raw)\n" + "".join(f.init() for f in fields)
+    body += "        p.enter_object()?\n        while p.next_field_key()? is .Some(k) {\n"
+    if fields:
+        arms = [f"            if std.json.key_eq(k, {q(f.key)}) {{ {f.local} = {f.read()} }}" for f in fields]
+        body += " else ".join(a if i == 0 else a.strip() for i, a in enumerate(arms)).replace(" else ", "\n            else ")
+        body += "\n            else { p.skip_value()? }\n        }\n"
+    else:
+        body = body.replace("is .Some(k)", "is .Some(_)") + "            p.skip_value()?\n        }\n"
+    inits = []
+    for f in fields:
+        pre, val = f.finish()
+        body += pre
+        inits.append(f"{f.name}: move {val}")
+    if tail:
+        body += f"        let tail: {tail[1]} = acp.wire.decode(raw)?\n"
+        inits.append(f"{tail[0]}: move tail")
+    body += "        at = end\n"
+    body += f"        {name} {{ {', '.join(inits)} }}\n"
+    return out + impl(name, OBJECT_TO_JSON.format(name=name), body)
+
+
+def tag_of(variants: list[dict]) -> str | None:
+    for v in variants:
+        for k, p in v.get("properties", {}).items():
+            if "const" in p:
+                return k
+    return None
+
+
+def tagged(name: str, d: dict, variants: list[dict], base: list[str]) -> str:
+    key = tag_of(variants)
+    assert key
+    decl, put, read, null = "", "", "", ""
+    for v in variants:
+        props = v.get("properties", {})
+        const = props.get(key, {}).get("const")
+        if const is None:
+            if props.get(key) == {"type": "null"}:
+                decl += doc(f"`{key}` is missing or `null`.", "    ") + "    Unspecified\n"
+                put += "        .Unspecified => {}\n"
+                null = ".Unspecified"
+            elif key not in props and (payload := ref(v)):  # told apart by having no tag
+                variant = pascal(v.get("title") or payload)
+                decl += doc(v.get("description"), "    ") + f"    {variant}({payload})\n"
+                put += f"        .{variant}(v) => {payload}.put_fields(v, mut out, mut at, mut first)\n"
+                null = f".{variant}(acp.wire.decode<{payload}>(raw)?)"
+            continue
+        variant = pascal(const)
+        decl += doc(v.get("description"), "    ")
+        extra = {k: p for k, p in props.items() if k != key}
+        tagw = f"acp.wire.field(mut out, mut at, mut first, {q(key)}, {q(const)})"
+        if payload := ref({"allOf": v.get("allOf", [])}):
+            decl += f"    {variant}({payload})\n"
+            put += f"        .{variant}(v) => {{ {tagw}; {payload}.put_fields(v, mut out, mut at, mut first) }}\n"
+            value = f".{variant}(acp.wire.decode<{payload}>(raw)?)"
+        elif extra:
+            ((k, p),) = extra.items()
+            t = base_type(p)[0]
+            decl += f"    {variant}({t})\n"
+            put += f"        .{variant}(v) => {{ {tagw}; acp.wire.field(mut out, mut at, mut first, {q(k)}, v) }}\n"
+            value = f".{variant}(std.json.Cursor.new(raw).field({q(k)})?.decode<{t}>()?)"
+        else:
+            decl += f"    {variant}\n"
+            put += f"        .{variant} => {tagw}\n"
+            value = f".{variant}"
+        read += f"            {q(const)} => {value},\n"
+    decl += doc("A member this version of the protocol does not name.", "    ") + "    Other(acp.wire.Unknown)\n"
+    put += "        .Other(u) => acp.wire.unknown_fields(mut out, mut at, mut first, u)\n"
+    out = doc(d.get("description")) + f"@derive(std.Eq)\npub enum {name} {{\n{decl}}}\n\n"
+    out += PUT.format(name=name) + f"    match x {{\n{put}    }}\n}}\n\n"
+    body = SPAN + f"        let found = acp.wire.tag(raw, {q(key)})?\n"
+    body += f"        at = end\n        let .Some(tag) = move found else {{ {'return ' + null if null else f'fail acp.wire.missing({q(key)})'} }}\n"
+    names = ", ".join(q(b) for b in base)
+    body += f"        match tag {{\n{read}            _ => .Other(acp.wire.unknown(raw, move tag, [{names}])?),\n        }}\n"
+    return out + impl(name, OBJECT_TO_JSON.format(name=name), body)
+
+
+def untagged(name: str, d: dict, variants: list[dict], fields: bool = False) -> str:
+    decl, write, put, read = "", "", "", ""
+    for v in variants:
+        t = ref(v) or base_type(v)[0]
+        variant = pascal(v.get("title") or t.rsplit(".", 1)[-1])
+        if variant == "Str":
+            variant = "Text"
+        decl += doc(v.get("description"), "    ") + f"    {variant}({t})\n"
+        write += f"            .{variant}(v) => std.Json.to_json(v, mut out, mut at)\n"
+        put += f"        .{variant}(v) => {t}.put_fields(v, mut out, mut at, mut first)\n"
+        strict = f"(try {{ acp.wire.decode<{t}>(raw)? }}).ok()"
+        read += f"        let as_{snake(variant)}: Option<{t}> = {strict}\n        if move as_{snake(variant)} is .Some(v) {{ return .{variant}(move v) }}\n"
+    out = doc(d.get("description")) + f"@derive(std.Eq)\npub enum {name} {{\n{decl}}}\n\n"
+    if fields:
+        out += PUT.format(name=name) + f"    match x {{\n{put}    }}\n}}\n\n"
+    body = SPAN + "        at = end\n" + read
+    body += f'        fail {BAD} {{ at: start, field: .None, expected: "{name}", found: .Other }}\n'
+    return out + impl(name, f"        match x {{\n{write}        }}\n", body)
+
+
+def open_enum(name: str, d: dict, variants: list[dict]) -> str:
+    consts = [v for v in variants if "const" in v]
+    is_open = len(consts) < len(variants)
+    decl = "".join(doc(v.get("description"), "    ") + f"    {pascal(v['const'])}\n" for v in consts)
+    # `other` can be a named member, and so can `unknown`, so the open end is `Unrecognized`.
+    if is_open:
+        decl += doc("A value this version of the protocol does not name.", "    ") + "    Unrecognized(str)\n"
+    out = doc(d.get("description")) + f"@derive(std.Eq)\npub enum {name} {{\n{decl}}}\n\n"
+    arms = "".join(f"        .{pascal(v['const'])} => {q(v['const'])}\n" for v in consts)
+    if is_open:
+        arms += "        .Unrecognized(s) => s\n"
+    out += f"pub fn {name}.as_str(x: {name}) -> view str {{\n    match x {{\n{arms}    }}\n}}\n\n"
+    read = "".join(f"            {q(v['const'])} => .{pascal(v['const'])},\n" for v in consts)
+    other = ".Unrecognized(move s)" if is_open else f'fail {BAD} {{ at, field: .None, expected: "{name}", found: .Str }}'
+    body = f"        let s: str = std.Json.from_json_at(bytes, mut at, 0)?\n        match s {{\n{read}            _ => {other},\n        }}\n"
+    return out + impl(name, f"        std.json.put_str(mut out, mut at, {name}.as_str(x))\n", body)
+
+
+def newtype(name: str, d: dict) -> str:
+    t = base_type(d)[0]
+    out = doc(d.get("description"))
+    derive = "std.Eq, std.Hash, std.Show" + ("" if t == "str" else ", Copy")
+    out += f"@derive({derive}, std.Json)\n@std.Json(transparent)\npub struct {name} {{ pub value: {t} }}\n\n"
+    if t == "str":
+        out += f"pub fn {name}.new(value: str) -> {name} {{ {name} {{ value: value.clone() }} }}\n\n"
+    return out
+
+
+def generate_type(name: str, d: dict) -> str:
+    variants = d.get("anyOf") or d.get("oneOf")
+    req = set(d.get("required", []))
+    if d.get("type") == "object":
+        key = tag_of(variants) if variants else None
+        fields = [Field(name, k, p, k in req) for k, p in d.get("properties", {}).items() if k != key]
+        if not variants:
+            return struct(name, d, fields)
+        if key is None:
+            return struct(name, d, fields, ("scope", SCOPE)).replace("scope:", "r#scope:").replace("x.scope", "x.r#scope")
+        kind = f"{name}Kind"
+        return struct(name, d, fields, ("kind", kind)) + tagged(kind, {}, variants, [f.key for f in fields])
+    if variants is None:
+        return newtype(name, d)
+    if all(v.get("type") == "string" for v in variants):
+        return open_enum(name, d, variants)
+    if all(v.get("type") == "integer" for v in variants):
+        out = newtype(name, {"description": d.get("description"), "type": "integer", "format": "int32"})
+        for v in variants:
+            if "const" in v:
+                label = snake(v.get("title", "")).replace(" ", "_").upper() or f"CODE_{abs(v['const'])}"
+                out += doc(v.get("description")) + f"pub const {name}.{label}: i32 = {v['const']}\n\n"
+        return out
+    if tag_of(variants):
+        return tagged(name, d, variants, [])
+    return untagged(name, d, variants)
+
+
+def schema() -> str:
+    head = f"/// Types and JSON codecs of ACP v{META['version']} with its unstable parts.\n/// Generated by `tools/generate.py`; do not edit.\nnamespace acp\n\n"
+    out = [head]
+    out.append(untagged(SCOPE, {"description": "What an elicitation belongs to."},
+                        [{"title": "session", "$ref": "#/$defs/ElicitationSessionScope"},
+                         {"title": "request", "$ref": "#/$defs/ElicitationRequestScope"}], fields=True))
+    for name, d in DEFS.items():
+        if name not in SKIP and name not in ALIAS:
+            out.append(generate_type(name, d))
+    return "".join(out).rstrip() + "\n"
+
+
+def methods() -> str:
+    out = "/// The methods each side answers, and typed calls for them.\n/// Generated by `tools/generate.py`; do not edit.\nnamespace acp\n\n"
+    cancel = {k: v for k, v in SCHEMA["x-methods"]["protocol"].items()}
+    for side, other in (("agent", "Client"), ("client", "Agent")):
+        table = SCHEMA["x-methods"][side] | cancel
+        calls = [(m, x) for m, x in table.items() if "request" in x]
+        notes = [(m, x) for m, x in table.items() if "notification" in x]
+        for label, rows, key, what in (("Call", calls, "request", "request"), ("Note", notes, "notification", "notification")):
+            name = f"{side.capitalize()}{label}"
+            typed = [(m, pascal(re.sub(r"^session/|^\\$/", "", m)), ref({"$ref": x[key]})) for m, x in rows]
+            out += f"/// A {what} the {side} receives.\n@derive(std.Eq)\npub enum {name} {{\n"
+            out += "".join(f"    /// `{m}`\n    {v}({t})\n" for m, v, t in typed)
+            out += f"    /// An extension method; its name starts with `_`.\n    Ext {{ method: str, params: {VALUE} }}\n}}\n\n"
+            out += f"/// Decodes the parameters of `method`; omitted ones read as `{{}}`.\npub fn {name}.decode(method: str, params: Option<str>) -> {name} fails {{ jsonrpc.RpcError }} {{\n"
+            out += '    let raw: str = params ?? "{}"\n    match method {\n'
+            out += "".join(f"        {q(m)} => .{v}(params_of<{t}>(raw)?),\n" for m, v, t in typed)
+            out += f"        _ => {{\n            if !method.starts_with(\"_\") {{ fail jsonrpc.RpcError.method_not_found_name(method) }}\n            .Ext {{ method: method.clone(), params: params_of<{VALUE}>(raw)? }}\n        }}\n    }}\n}}\n\n"
+        for m, x in calls:
+            t = ref({"$ref": x["request"]})
+            r = ref({"$ref": x["result"]})
+            fn = snake(re.sub(r"Request$", "", t)) if t != VALUE else snake(m.replace("/", "_"))
+            if other == "Client":
+                out += f"/// `{m}`: sends it and waits for the answer; what arrives meanwhile is kept for [[Client.next]].\n"
+                out += f"pub fn Client.{fn}(mut c: Client, params: {t}) -> {r} fails {{ CallError, std.sys.IoError }} {{ c.call<{t}, {r}>({q(m)}, params)? }}\n\n"
+            else:
+                out += f"/// `{m}`: the answer arrives as [[AgentEvent.Reply]] with this ID; read it with `decode_result<{r}>()`.\n"
+                out += f"pub fn Agent.{fn}(mut a: Agent, params: {t}) -> jsonrpc.Id {{ a.peer.request({q(m)}, params) }}\n\n"
+        for m, x in notes:
+            t = ref({"$ref": x["notification"]})
+            fn = snake(re.sub(r"Notification$", "", t))
+            if other == "Client":
+                out += f"/// `{m}`\npub fn Client.{fn}(mut c: Client, params: {t}) fails {{ std.sys.IoError }} {{ c.notify({q(m)}, params)? }}\n\n"
+            else:
+                out += f"/// `{m}`\npub fn Agent.{fn}(mut a: Agent, params: {t}) {{ a.peer.notify({q(m)}, params) }}\n\n"
+    return out.rstrip() + "\n"
+
+
+def roundtrip() -> str:
+    """A small program for `tools/roundtrip.py`: `Type<TAB>json` per line in, re-encoded JSON out."""
+    names = [n for n in DEFS if n not in SKIP and n not in ALIAS]
+    out = "/// Re-encodes `Type<TAB>json` lines, for `tools/roundtrip.py`.\n/// Generated by `tools/generate.py`; do not edit.\nnamespace acp.roundtrip\n\n"
+    out += f"priv fn again<T: std.Json>(json: str) -> str fails {{ {BAD} }} {{ std.json.encode(std.json.decode<T>(json)?) }}\n\n"
+    out += f"priv fn convert(name: str, json: str) -> str fails {{ {BAD} }} {{\n    match name {{\n"
+    out += "".join(f"        {q(n)} => again<acp.{n}>(json)?,\n" for n in names)
+    out += f"        _ => fail {BAD} {{ at: 0, field: .None, expected: \"a type name\", found: .Str }}\n    }}\n}}\n\n"
+    out += """pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, Malformed } {
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    let text = input.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        let tab = line.find("\\t") ?? 0
+        let r = try { convert(line[0..tab], line[tab + 1..line.len()])? } catch { e => "error: $e" }
+        out.push_str(r)
+        out.push_byte('\\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}
+"""
+    return out
+
+
+def main() -> int:
+    files = {"schema.blood": schema(), "methods.blood": methods(), "roundtrip.blood": roundtrip()}
+    stale = [n for n, text in files.items() if not (ROOT / n).exists() or (ROOT / n).read_text() != text]
+    if "--check" in sys.argv:
+        print("stale: " + ", ".join(stale) if stale else "up to date")
+        return bool(stale)
+    for n in stale:
+        (ROOT / n).write_text(files[n])
+    print({n: t.count("\n") for n, t in files.items()})
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

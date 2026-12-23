@@ -1,0 +1,78 @@
+namespace acp.tests
+
+priv const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"}}}\n"
+
+priv fn sent(mut a: acp.Agent) -> str fails { Malformed } {
+    let s = a.peer.output.to_str()?
+    a.peer.output.clear()
+    s
+}
+
+test "a message may arrive cut anywhere" (seed: u64) {
+    let p = acp.Peer.new()
+    let text = "$HELLO\n  \n{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"é\"}}\n"
+    let bytes = std.bytes.of_str(text)
+    let got: Vec<str> = []
+    let at: u64 = 0
+    let step = seed * 7 + 1
+    while at < bytes.len() {
+        let end = std.num.min(at + step, bytes.len())
+        p.feed(bytes.view_of()[at..end])
+        while p.next() is .Some(m) {
+            match m {
+                .Request(r) => got.push(r.method.clone())
+                .Notification(n) => got.push(n.method.clone())
+                .Response(_) => got.push("response")
+            }
+        }
+        at = end
+    }
+    assert std.text.join(got, " ") == "initialize session/cancel"
+    assert p.output.len() == 0
+}
+
+test "broken lines are answered, broken responses are not" {
+    let p = acp.Peer.new()
+    p.feed("nope\n[]\n{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"x\"}\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":3}\n{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":1,\"error\":2}\n")
+    assert p.next().is_none()
+    let lines = p.output.to_str()?.lines()
+    assert lines.len() == 4
+    assert lines[0].contains("-32700") && lines[0].contains("\"id\":null")
+    assert lines[1].contains("-32600") && lines[2].contains("-32600")
+    assert lines[3].contains("-32600") && lines[3].contains("\"id\":7")
+}
+
+test "initialize comes first, once, and in a known version" {
+    let a = acp.Agent.new()
+    a.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/list\"}\n")
+    assert a.next().is_none()
+    assert sent(mut a)?.contains("-32600")
+    a.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+    assert a.next().is_none()
+    assert sent(mut a)?.contains("\"data\":{\"requested\":1,\"supported\":[2]}")
+    a.peer.feed(HELLO)
+    assert a.next() is .Some(.Call { call: .Initialize(_), .. })
+    a.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\"}\n$HELLO")
+    assert a.next() is .Some(.Call { call: .List(_), .. })
+    assert a.next().is_none()
+    assert sent(mut a)?.contains("already initialized")
+}
+
+test "a patch tells omitted, null and a value apart" {
+    let u: acp.ToolCallUpdate = std.json.decode("{\"toolCallId\":\"c\",\"title\":null,\"kind\":\"edit\",\"status\":\"_new\"}")?
+    assert u.title is .Clear && u.name is .Unchanged && u.kind == .Set(.Edit)
+    assert u.status == .Set(.Unrecognized("_new"))
+    assert std.json.encode(u) == "{\"toolCallId\":\"c\",\"title\":null,\"kind\":\"edit\",\"status\":\"_new\"}"
+}
+
+test "malformed optional fields and list items are dropped" {
+    let r: acp.InitializeResponse = std.json.decode("{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\",\"title\":5},\"capabilities\":7,\"authMethods\":[1,{\"type\":\"agent\",\"methodId\":\"m\",\"name\":\"n\"}]}")?
+    assert r.info.title.is_none() && r.capabilities.session.is_none() && r.auth_methods.len() == 1
+}
+
+test "an unknown union member survives" {
+    let text = "{\"type\":\"_vendor/thing\",\"z\":[1,2.50],\"a\":null}"
+    let b: acp.ContentBlock = std.json.decode(text)?
+    assert b is .Other(u) && u.tag == "_vendor/thing"
+    assert std.json.encode(b) == text
+}

@@ -1,0 +1,111 @@
+"""Check the codecs: random valid values of every schema type must survive decode + encode.
+
+    blood build acp.roundtrip.main -o build/roundtrip && python3 -I tools/roundtrip.py build/roundtrip [seed]
+"""
+
+import json
+import random
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFS = json.loads((ROOT / "schema/schema.unstable.json").read_text())["$defs"]
+SOURCE = (ROOT / "roundtrip.blood").read_text()
+NAMES = [n for n in DEFS if f'"{n}" => again' in SOURCE]
+PATCH = set((ROOT / "tools/patch_fields.txt").read_text().split())
+TEXT = ["", "x", "héllo", 'quote " \\ \n', "日本", "_vendor/x", "a" * 40, "\u2028🙂"]
+
+
+def merge(a: dict, b: object) -> dict:
+    return {**a, **b} if isinstance(b, dict) else a
+
+
+def make(r: random.Random, o: dict, owner: str = "", depth: int = 0) -> object:
+    if "$ref" in o:
+        name = o["$ref"].rsplit("/", 1)[1]
+        return make(r, DEFS[name], name, depth + 1)
+    if "const" in o:
+        return o["const"]
+    out: object = None
+    variants = o.get("anyOf") or o.get("oneOf")
+    if variants:
+        v = r.choice(variants)
+        out = make(r, v, "", depth)
+        if "properties" in v and "const" not in str(v["properties"]) and isinstance(out, dict):
+            for k, p in v["properties"].items():  # the open end of a tagged union
+                if p == {"type": "string"} or p.get("type") == "string":
+                    out[k] = "_custom"
+            if any(p.get("type") == "string" for p in v["properties"].values()):
+                out["zExtra"] = {"b": [1, 2.5, None], "a": "kept"}
+        if not (isinstance(out, dict) and o.get("properties")):
+            return out
+    for part in o.get("allOf", []):
+        got = make(r, part, "", depth)
+        out = merge(out, got) if isinstance(out, dict) else got
+    if o.get("allOf") and "properties" not in o:
+        return out
+    t = o.get("type")
+    if isinstance(t, list):
+        t = r.choice(t)
+    if t == "object" or "properties" in o:
+        res = {}
+        req = o.get("required", [])
+        for k, p in o.get("properties", {}).items():
+            if isinstance(out, dict) and k in out:
+                continue
+            if k in req or r.random() < max(0.15, 0.7 - depth * 0.12):
+                v = make(r, p, "", depth + 1)
+                # Omitted and `null` (or an empty list) are the same thing except in patches.
+                if k not in req and f"{owner}.{k}" not in PATCH and v in (None, []):
+                    continue
+                res[k] = v
+        extra = o.get("additionalProperties")
+        if isinstance(extra, dict):
+            res |= {f"k{i}": make(r, extra, "", depth + 1) for i in range(r.randrange(3))}
+        elif extra and "properties" not in o:
+            res |= {"k": r.choice([1, "v", None, {"n": 1.5}])}
+        return merge(res, out)
+    match t:
+        case "string":
+            return r.choice(TEXT)
+        case "integer":
+            return r.choice([0, 1, 7, 65535])
+        case "number":
+            return r.choice([0.5, 1.25, -3.5, 1e21])
+        case "boolean":
+            return r.random() < 0.5
+        case "array":
+            return [make(r, o["items"], "", depth + 1) for _ in range(r.randrange(o.get("minItems", 0), 3) or o.get("minItems", 0))]
+        case "null":
+            return None
+    return r.choice([1, "any", {"deep": [True]}, [1]])
+
+
+def same(want: object, got: object) -> bool:
+    """Equal, but for an omitted field with the default `{}` that is written out."""
+    if isinstance(want, dict) and isinstance(got, dict):
+        extra = got.keys() - want.keys()
+        return extra <= {"capabilities"} and all(got[k] == {} for k in extra) and all(k in got and same(v, got[k]) for k, v in want.items())
+    return want == got
+
+
+def main() -> int:
+    r = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
+    cases = [(n, make(r, DEFS[n], n)) for n in NAMES for _ in range(40)]
+    text = "".join(f"{n}\t{json.dumps(v, ensure_ascii=r.random() < 0.5)}\n" for n, v in cases)
+    run = subprocess.run([sys.argv[1]], input=text.encode(), capture_output=True, check=True)
+    lines = run.stdout.decode().split("\n")[:-1]
+    assert len(lines) == len(cases), (len(lines), len(cases))
+    bad: dict[str, list[str]] = {}
+    for (n, want), line in zip(cases, lines, strict=True):
+        if line.startswith("error:") or not same(want, json.loads(line)):
+            bad.setdefault(n, []).append(f"  in  {json.dumps(want)[:500]}\n  out {line[:500]}")
+    for n, rows in list(bad.items())[:12]:
+        print(f"{n}: {len(rows)} of 40\n{rows[0]}")
+    print(f"{len(NAMES)} types, {len(cases)} values, {sum(map(len, bad.values()))} wrong in {len(bad)} types")
+    return bool(bad)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,60 @@
+/// Sends one prompt to an ACP v2 agent and prints what it says.
+///
+///     blood build acp.ask.main -o build/ask && build/ask "hello there" build/echo-agent
+///
+/// Permission requests get their first `allow_once` option.
+namespace acp.ask
+
+priv fn allow(r: acp.RequestPermissionRequest) -> acp.RequestPermissionResponse {
+    for o in r.options {
+        if o.kind is .AllowOnce {
+            return acp.RequestPermissionResponse { outcome: .Selected(acp.SelectedPermissionOutcome { option_id: o.option_id.clone() }) }
+        }
+    }
+    acp.RequestPermissionResponse { outcome: .Cancelled(acp.CancelledPermissionOutcome {}) }
+}
+
+/// Runs one turn and gives the agent's text.
+pub fn turn(mut c: acp.Client, cwd: str, prompt: str) -> str needs { std.sys.Clock } fails { acp.CallError, std.sys.IoError } {
+    let _ = c.initialize(acp.InitializeRequest {
+        protocol_version: acp.ProtocolVersion { value: acp.VERSION }
+        info: acp.Implementation { name: "blood-ask", version: "0.1.0" }
+    })?
+    let session = c.new_session(acp.NewSessionRequest { cwd: acp.AbsolutePath.new(cwd) })?.session_id
+    let _ = c.prompt(acp.PromptRequest { session_id: session.clone(), prompt: [.Text(acp.TextContent { text: prompt.clone() })] })?
+    let said = ""
+    while c.is_open() {
+        let e = c.next(1_000_000_000)?
+        if e is .Some(.Call { id, call: .RequestPermission(r) }) { c.reply(id, allow(r))? }
+        if e is .Some(.Call { id, call }) && !(call is .RequestPermission(_)) { c.reject(id, jsonrpc.RpcError.method_not_found())? }
+        if e is .Some(.Note(.Update(n))) {
+            match n.update {
+                .AgentMessageChunk(m) => if m.content is .Text(t) { said.push(t.text) }
+                .StateUpdate(.Idle(_)) => return said
+                _ => {}
+            }
+        }
+    }
+    fail acp.CallError.Closed
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { std.sys.Stdio.eprintln("usage: ask PROMPT AGENT [ARG...]"); return 2 }
+        try {
+            let cmd = std.sys.command(args[1])
+            cmd.args = args[2..args.len()].to_vec()
+            let c = acp.Client.open(cmd)?
+            defer acp.Client.close(move c)
+            let said = turn(mut c, std.sys.Env.var("PWD") ?? "/", args[0])?
+            std.sys.Stdio.write_out("$said\n")?
+            0
+        } catch {
+            acp.CallError.Refused(e) => { std.sys.Stdio.eprintln("the agent refused: ${e.message}"); 1 }
+            acp.CallError.Malformed(why) => { std.sys.Stdio.eprintln("the agent's answer is malformed: $why"); 1 }
+            acp.CallError.Closed => { std.sys.Stdio.eprintln("the agent stopped"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+        }
+    }
+}

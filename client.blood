@@ -1,0 +1,151 @@
+/// The client's side: starts an agent as a child process and talks to it over its stdio.
+namespace acp
+
+/// What an agent sent.
+@derive(std.Eq)
+pub enum ClientEvent {
+    /// A request; answer it with [[Client.reply]] or [[Client.reject]].
+    Call { id: jsonrpc.Id, call: ClientCall }
+    Note(ClientNote)
+    /// The answer to a [[Client.send]].
+    Reply(jsonrpc.Response)
+    /// A notification that could not be read, and why.
+    Invalid { method: str, problem: str }
+}
+
+/// Why a call gave no result.
+@derive(std.Eq, std.Show)
+pub enum CallError {
+    /// The agent answered with an error.
+    Refused(jsonrpc.RpcError)
+    /// The agent's result does not match the schema.
+    Malformed(str)
+    /// The agent exited or closed its stdout.
+    Closed
+}
+
+pub struct Client {
+    priv child: std.sys.IoChild
+    pub peer: Peer
+    /// Events that arrived while a call waited for its answer, oldest first.
+    priv waiting: Vec<ClientEvent>
+    priv open: bool
+}
+
+/// Starts `program`. Its stderr is discarded.
+pub fn Client.open(cmd: std.sys.Command) -> Client needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    Client { child: std.sys.spawn_io(cmd, options)?, peer: Peer.new(), waiting: Vec.new(), open: true }
+}
+
+/// Closes the agent's stdin, which asks it to exit, and stops it if it has not after two seconds.
+pub fn Client.close(move c: Client) needs { std.sys.Process } {
+    let Client { child, .. } = move c
+    child.close_stdin()
+    let _ = child.wait_within(2_000_000_000) ?? .None
+    std.sys.IoChild.abort(move child)
+}
+
+/// Whether the agent can still send something.
+pub fn Client.is_open(c: Client) -> bool { c.open || c.waiting.len() > 0 }
+
+/// The next event, or `.None` after `timeout_ns` or once the agent has closed its stdout.
+pub fn Client.next(mut c: Client, timeout_ns: u64) -> Option<ClientEvent> needs { std.sys.Clock } fails { std.sys.IoError } {
+    if c.waiting.len() > 0 { return (try c.waiting.remove(0)).ok() }
+    let start = std.sys.Clock.now()
+    loop {
+        c.flush()?
+        if c.take() is .Some(e) { return .Some(e.clone()) }
+        c.flush()?
+        let spent = std.sys.Clock.now() - start
+        if !c.open || spent > timeout_ns || !c.read(timeout_ns - spent)? { return .None }
+        continue
+    }
+}
+
+/// Sends a request without waiting; its answer arrives as [[ClientEvent.Reply]] with this ID.
+pub fn Client.send<P: std.Json>(mut c: Client, method: str, params: P) -> jsonrpc.Id fails { std.sys.IoError } {
+    let id = c.peer.request(method, params)
+    c.flush()?
+    id
+}
+
+/// Sends a request and waits for its result. The typed methods, such as [[Client.new_session]],
+/// use this; it also reaches extension methods.
+pub fn Client.call<P: std.Json, R: std.Json>(mut c: Client, method: str, params: P) -> R fails { CallError, std.sys.IoError } {
+    let id = c.send(method, params)?
+    loop {
+        while c.take() is .Some(e) {
+            if e is .Reply(r) && r.id == id { return result_of<R>(r)? }
+            c.waiting.push(e.clone())
+        }
+        c.flush()?
+        if !c.open { fail CallError.Closed }
+        let _ = c.read(std.u64.MAX)?
+        continue
+    }
+}
+
+priv fn result_of<R: std.Json>(r: jsonrpc.Response) -> R fails { CallError } {
+    match r.outcome {
+        .Error(e) => fail CallError.Refused(e.clone())
+        .Result { raw } => try { std.json.decode<R>(raw)? } catch { e => fail CallError.Malformed("$e") }
+    }
+}
+
+pub fn Client.notify<P: std.Json>(mut c: Client, method: str, params: P) fails { std.sys.IoError } {
+    c.peer.notify(method, params)
+    c.flush()?
+}
+
+pub fn Client.reply<T: std.Json>(mut c: Client, id: jsonrpc.Id, result: T) fails { std.sys.IoError } {
+    c.peer.respond(id, result)
+    c.flush()?
+}
+
+pub fn Client.reject(mut c: Client, id: jsonrpc.Id, e: jsonrpc.RpcError) fails { std.sys.IoError } {
+    c.peer.reject(id, e)
+    c.flush()?
+}
+
+/// An event from what has already been read.
+priv fn Client.take(mut c: Client) -> Option<ClientEvent> {
+    while c.peer.next() is .Some(m) {
+        match m {
+            .Request(r) => {
+                let call: Result<ClientCall, jsonrpc.RpcError> = try ClientCall.decode(r.method, r.params)
+                match move call {
+                    .Ok(x) => return .Some(.Call { id: r.id.clone(), call: move x })
+                    .Err(e) => c.peer.reject(r.id, e)
+                }
+            }
+            .Notification(n) => {
+                let note: Result<ClientNote, jsonrpc.RpcError> = try ClientNote.decode(n.method, n.params)
+                match move note {
+                    .Ok(x) => return .Some(.Note(move x))
+                    .Err(e) => return .Some(.Invalid { method: n.method.clone(), problem: e.message.clone() })
+                }
+            }
+            .Response(r) => return .Some(.Reply(r.clone()))
+        }
+    }
+    .None
+}
+
+/// Reads once. `false` when nothing came in time.
+priv fn Client.read(mut c: Client, timeout_ns: u64) -> bool fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let n: u64 = try { c.child.read_stdout_within(mut chunk, timeout_ns)? } catch {
+        std.sys.IoError { path, kind } => if kind is .TimedOut { return false } else { fail std.sys.IoError { path, kind } },
+    }
+    if n == 0 { c.open = false }
+    c.peer.feed(chunk)
+    true
+}
+
+priv fn Client.flush(mut c: Client) fails { std.sys.IoError } {
+    if c.peer.output.len() == 0 { return }
+    c.child.write_all(c.peer.output)?
+    c.peer.output.clear()
+}
