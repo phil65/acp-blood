@@ -49,6 +49,10 @@ test "a proxy lowers the version it cannot speak, and refuses a chain that goes 
     let _ = through(mut q, "\"id\":2,\"method\":\"proxy/initialize\",\"params\":{\"protocolVersion\":2}")?
     assert through(mut q, "\"id\":1,\"result\":{\"protocolVersion\":1}")?.contains("\"error\"")
     assert q.version == 0
+
+    let r = acp.Proxy.new([1, 2])
+    let _ = through(mut r, "\"id\":1,\"method\":\"proxy/initialize\",\"params\":{\"protocolVersion\":1}")?
+    assert through(mut r, "\"id\":1,\"result\":{\"protocolVersion\":2}")?.contains("\"error\"")
 }
 
 test "messages pass unchanged in both directions" {
@@ -85,11 +89,11 @@ test "a proxy has requests of its own, to both sides" {
     let p = started(2)?
     let a = p.request(.Agent, "_a", .Some("true"))
     let c = p.request(.Client, "_c", .None)
-    p.notify(.Agent, "_n", .Some("[1]"))
+    p.notify(.Agent, "_n", .Some("[\n1]"))
     let lines = took(mut p.peer)?.lines()
     assert lines[0] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"proxy/successor\",\"params\":{\"method\":\"_a\",\"params\":true}}"
     assert lines[1] == "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"_c\"}"
-    assert lines[2].contains("\"method\":\"_n\",\"params\":[1]")
+    assert lines[2].contains("\"method\":\"_n\",\"params\":[ 1]")
     assert feed(mut p, "\"id\":3,\"result\":1") is .Some(.Reply(r)) && r.id == c
     assert feed(mut p, "\"id\":2,\"result\":1") is .Some(.Reply(r)) && r.id == a
 }

@@ -130,9 +130,10 @@ pub fn serve<S>(
                 .Err(_) => break
                 .Ok(l) => {
                     if l.again || ready.contains(l.wire.token) {
-                        l.again = false
                         if !(l.use is .Last { .. }) { l.at = now }
-                        if !l.wire.paused { l.wire.fill() }
+                        // What is left over comes first, so that it cannot pile up.
+                        if !l.again && !l.wire.paused { l.wire.fill() }
+                        l.again = false
                         let read = try l.read(options, versions, mut lives, mut count, fresh)
                         if read.is_err() { l.use = .Last { linger: false } }
                     }
@@ -169,6 +170,10 @@ pub fn serve<S>(
                 .Ok(l) => {
                     if (try l.write(options, mut lives, now)).ok() ?? false {
                         watch.update(mut l.wire)
+                        if l.wire.paused && l.wire.pending() < AHEAD {
+                            l.wire.paused = false
+                            l.again = true
+                        }
                         if l.again { timeout = 0 }
                         kept.push_linear(move l)
                     } else {
@@ -510,20 +515,14 @@ priv fn Link.write<S>(mut l: Link, options: Options, mut lives: Vec<Live<S>>, no
     l.wire.flush()
     if l.wire.broken { return false }
     // A client that has said all it will still gets its answers, but nothing that is yet to come.
-    if l.wire.ended && (l.wire.is_flushed() || !(l.use is .Requests || l.use is .Last { .. })) { return false }
+    if l.wire.ended && ((l.wire.is_flushed() && !l.wire.paused && !l.again) || !(l.use is .Requests || l.use is .Last { .. })) { return false }
     if l.wire.moved != l.moved {
         l.moved = l.wire.moved
         l.at = now
     }
     let quiet = now - std.num.min(l.at, now)
     match l.use {
-        .Requests => {
-            if l.wire.paused && l.wire.pending() < AHEAD {
-                l.wire.paused = false
-                l.again = true
-            }
-            quiet < options.idle_ns
-        }
+        .Requests => quiet < options.idle_ns
         .Waiting { n, keep, extra } => {
             // Requests sent behind it wait, but not without limit.
             if l.wire.input.len() > options.max_body + 65_536 { return false }
@@ -627,6 +626,11 @@ priv fn Stream.take(mut s: Stream) -> Option<str> {
     s.size -= line.len()
     if s.taken == s.lines.len() {
         s.lines.clear()
+        s.taken = 0
+    } else if s.taken > 1024 && s.taken > s.lines.len() / 2 {
+        let rest: Vec<str> = Vec.new()
+        for i in s.taken..s.lines.len() { rest.push(std.mem.replace(mut s.lines[i], "")) }
+        s.lines = move rest
         s.taken = 0
     }
     .Some(line)

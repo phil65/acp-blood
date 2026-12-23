@@ -14,9 +14,12 @@ done
 for seed in 1 2 3 4 5 6; do python3 -I tools/roundtrip.py build/roundtrip $seed; done
 
 work=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$work"' EXIT
+servers=
+# shellcheck disable=SC2086 # several process IDs
+trap 'kill $servers 2>/dev/null || true; rm -rf "$work"' EXIT
 for v in "" --v1; do
     build/echo-agent $v --http 0 https://a.test >"$work/port$v" &
+    servers="$servers $!"
     while ! [ -s "$work/port$v" ]; do sleep 0.1; done
     port=$(cat "$work/port$v")
     for agent in "build/echo-agent $v" "http://127.0.0.1:$port" "ws://127.0.0.1:$port"; do

@@ -173,7 +173,7 @@ pub fn Peer.answer(mut p: Peer, id: jsonrpc.Id, outcome: jsonrpc.Outcome) {
             p.line("{\"jsonrpc\":\"2.0\",\"id\":")
             jsonrpc.encode_id_into(id, mut p.output)
             p.output.push_str(",\"result\":")
-            p.output.push_str(raw)
+            p.on_one_line(raw)
             p.output.push_str("}\n")
         }
     }
@@ -190,7 +190,14 @@ priv fn Peer.body_raw(mut p: Peer, key: str, method: str, params: Option<str>) {
     std.json.push_str(mut p.output, method)
     if params is .Some(raw) {
         p.output.push_str(",\"params\":")
-        p.output.push_str(raw)
+        p.on_one_line(raw)
     }
     p.output.push_str("}\n")
+}
+
+/// JSON text may have line breaks between its tokens.
+priv fn Peer.on_one_line(mut p: Peer, raw: str) {
+    let bytes: [u8] = raw
+    if std.bytes.find_byte(bytes, 0, bytes.len(), '\n') == bytes.len() { p.output.push_str(raw); return }
+    for b in bytes { p.output.push_byte(if b == '\n' { ' ' } else { b }) }
 }

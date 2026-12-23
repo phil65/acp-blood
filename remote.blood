@@ -447,7 +447,8 @@ priv fn Net.read(mut n: Net, ready: Vec<u64>)
             if n.readers[i].wire.broken { n.readers[i].wire.ended = true }
             let headless = n.readers[i].reply.head.is_none()
             // The stream of a session that is being closed may end in any way.
-            if n.readers[i].wire.ended && n.is_leaving(n.readers[i].session) {
+            let leaving = n.is_leaving(n.readers[i].session)
+            if leaving && n.readers[i].wire.ended {
                 let _ = try n.readers[i].take()
                 while n.readers[i].next() is .Some(text) { n.deliver(text)? }
                 n.readers[i].session = .Some(ENDED)
@@ -459,6 +460,7 @@ priv fn Net.read(mut n: Net, ready: Vec<u64>)
             if n.readers[i].reply.head is .Some(h) && h.status != 200 && n.readers[i].reply.done { fail n.readers[i].reply.failure() }
             while n.readers[i].next() is .Some(text) { n.deliver(text)? }
             if n.readers[i].reply.done {
+                if leaving { n.readers[i].session = .Some(ENDED) }
                 if n.readers[i].session is .Some(s) && s != ENDED { fail std.sys.io(.UnexpectedEof, "the server ended the event stream of session $s") }
                 if n.readers[i].session.is_none() { n.over = true }
             }

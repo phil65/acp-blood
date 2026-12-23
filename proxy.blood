@@ -38,7 +38,7 @@ pub struct Proxy {
     pub peer: Peer
     /// The protocol versions the handler knows.
     priv versions: Vec<u16>
-    /// The version of the chain, 0 before `initialize` has succeeded.
+    /// The version of the chain, 0 until the agent has answered `initialize`.
     pub version: u16
     /// Requests that were passed on and have no answer yet, by the ID they got.
     priv passed: Vec<(jsonrpc.Id, Passing)>
@@ -184,12 +184,17 @@ priv fn Proxy.admit(mut p: Proxy, r: jsonrpc.Request) -> Passing fails { jsonrpc
     Passing { id: .Some(r.id.clone()), from: .Client, method: r.method.clone(), params: r.params.clone() }
 }
 
-/// The answer to a request that was passed on. That to `initialize` must have a version this proxy knows.
-priv fn Proxy.checked(p: Proxy, to: Passing, outcome: jsonrpc.Outcome) -> jsonrpc.Outcome {
+/// The answer to a request that was passed on. That to `initialize` must have a version this proxy knows, and none newer than was asked for.
+priv fn Proxy.checked(mut p: Proxy, to: Passing, outcome: jsonrpc.Outcome) -> jsonrpc.Outcome {
     if to.from is .Client && to.method == "initialize" && outcome is .Result { raw } {
         let got = version_of(raw)
-        for v in p.versions { if got is .Some(g) && g.value == v { return outcome.clone() } }
-        let what: str = if got is .Some(g) { "protocol version ${g.value}, which this proxy does not know" } else { "no protocol version" }
+        let asked: u16 = if version_of(to.params ?? "{}") is .Some(a) { a.value } else { 0 }
+        if got is .Some(g) && g.value <= asked && p.versions.contains(g.value) {
+            // The handler may want to read the answer already.
+            p.version = g.value
+            return outcome.clone()
+        }
+        let what: str = if got is .Some(g) { "protocol version ${g.value}, which does not work here" } else { "no protocol version" }
         return .Error { error: jsonrpc.RpcError.internal_error("the agent chose $what") }
     }
     outcome.clone()
