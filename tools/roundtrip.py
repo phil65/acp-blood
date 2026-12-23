@@ -10,11 +10,21 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFS = json.loads((ROOT / "schema/schema.unstable.json").read_text())["$defs"]
+DEFS = json.loads((ROOT / "schema/v2/schema.unstable.json").read_text())["$defs"]
 SOURCE = (ROOT / "roundtrip.blood").read_text()
 NAMES = [n for n in DEFS if f'"{n}" => again' in SOURCE]
 PATCH = set((ROOT / "tools/patch_fields.txt").read_text().split())
 TEXT = ["", "x", "héllo", 'quote " \\ \n', "日本", "_vendor/x", "a" * 40, "\u2028🙂"]
+
+
+class Soft:
+    """A value whose field may be missing afterwards: `null` or `[]` where that means omitted, or an unknown field."""
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+
+
+INTS = {"uint16": [0, 7, 65535], "uint32": [0, 2**32 - 1], "uint64": [0, 2**53 + 1, 2**64 - 1], "int32": [-32022, 0, 2**31 - 1]}
 
 
 def merge(a: dict, b: object) -> dict:
@@ -56,10 +66,13 @@ def make(r: random.Random, o: dict, owner: str = "", depth: int = 0) -> object:
                 continue
             if k in req or r.random() < max(0.15, 0.7 - depth * 0.12):
                 v = make(r, p, "", depth + 1)
+                soft = k not in req and f"{owner}.{k}" not in PATCH
+                if soft and p.get("x-deserialize-default-on-null") and r.random() < 0.2:
+                    v = None
                 # Omitted and `null` (or an empty list) are the same thing except in patches.
-                if k not in req and f"{owner}.{k}" not in PATCH and v in (None, []):
-                    continue
-                res[k] = v
+                res[k] = Soft(v) if soft and v in (None, []) else v
+        if "properties" in o and not variants and r.random() < 0.2:
+            res["zzUnknown"] = Soft({"a": [1, {"b": None}]})
         extra = o.get("additionalProperties")
         if isinstance(extra, dict):
             res |= {f"k{i}": make(r, extra, "", depth + 1) for i in range(r.randrange(3))}
@@ -70,7 +83,7 @@ def make(r: random.Random, o: dict, owner: str = "", depth: int = 0) -> object:
         case "string":
             return r.choice(TEXT)
         case "integer":
-            return r.choice([0, 1, 7, 65535])
+            return r.choice(INTS.get(o.get("format", ""), [-(2**63), -1, 0, 2**63 - 1]))
         case "number":
             return r.choice([0.5, 1.25, -3.5, 1e21])
         case "boolean":
@@ -83,24 +96,37 @@ def make(r: random.Random, o: dict, owner: str = "", depth: int = 0) -> object:
 
 
 def same(want: object, got: object) -> bool:
-    """Equal, but for an omitted field with the default `{}` that is written out."""
+    """Equal, but for soft values and an omitted field with the default `{}` that is written out."""
+    if isinstance(want, Soft):
+        return same(want.value, got) or (want.value is None and got == {})
     if isinstance(want, dict) and isinstance(got, dict):
         extra = got.keys() - want.keys()
-        return extra <= {"capabilities"} and all(got[k] == {} for k in extra) and all(k in got and same(v, got[k]) for k, v in want.items())
-    return want == got
+        return extra <= {"capabilities"} and all(got[k] == {} for k in extra) and all(same(v, got[k]) if k in got else isinstance(v, Soft) for k, v in want.items())
+    if isinstance(want, list) and isinstance(got, list):
+        return len(want) == len(got) and all(map(same, want, got))
+    return want == got and isinstance(want, bool) == isinstance(got, bool)
+
+
+def unique(pairs: list[tuple[str, object]]) -> dict:
+    assert len({k for k, _ in pairs}) == len(pairs), f"repeated key in {pairs}"
+    return dict(pairs)
+
+
+def dump(value: object, **options: bool) -> str:
+    return json.dumps(value, default=lambda soft: soft.value, **options)
 
 
 def main() -> int:
     r = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
     cases = [(n, make(r, DEFS[n], n)) for n in NAMES for _ in range(40)]
-    text = "".join(f"{n}\t{json.dumps(v, ensure_ascii=r.random() < 0.5)}\n" for n, v in cases)
+    text = "".join(f"{n}\t{dump(v, ensure_ascii=r.random() < 0.5)}\n" for n, v in cases)
     run = subprocess.run([sys.argv[1]], input=text.encode(), capture_output=True, check=True)
     lines = run.stdout.decode().split("\n")[:-1]
     assert len(lines) == len(cases), (len(lines), len(cases))
     bad: dict[str, list[str]] = {}
     for (n, want), line in zip(cases, lines, strict=True):
-        if line.startswith("error:") or not same(want, json.loads(line)):
-            bad.setdefault(n, []).append(f"  in  {json.dumps(want)[:500]}\n  out {line[:500]}")
+        if line.startswith("error:") or not same(want, json.loads(line, object_pairs_hook=unique)):
+            bad.setdefault(n, []).append(f"  in  {dump(want)[:500]}\n  out {line[:500]}")
     for n, rows in list(bad.items())[:12]:
         print(f"{n}: {len(rows)} of 40\n{rows[0]}")
     print(f"{len(NAMES)} types, {len(cases)} values, {sum(map(len, bad.values()))} wrong in {len(bad)} types")

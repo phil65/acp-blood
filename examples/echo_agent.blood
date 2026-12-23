@@ -94,9 +94,11 @@ priv fn State.call(mut s: State, id: jsonrpc.Id, call: acp.AgentCall, mut a: acp
         .Resume(r) => {
             absolute(r.cwd)?
             let i = s.find(r.session_id)?
-            s.sessions[i].open = true
             if r.replay_from is .Some(f) {
                 if !(f is .Start(_)) { fail invalid("unsupported replayFrom") }
+            }
+            s.sessions[i].open = true
+            if r.replay_from.is_some() {
                 for u in s.sessions[i].history { a.update(r.session_id, u.clone()) }
                 a.update(r.session_id, .ReplayComplete(acp.ReplayComplete {}))
             }

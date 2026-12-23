@@ -1,0 +1,71 @@
+#:schema https://raw.githubusercontent.com/phil65/repodeck/main/schema/repodeck.schema.json
+schema_version = 1
+
+[[watch]]
+name = "ACP v1 schema"
+type = "github-commits"
+repo = "agentclientprotocol/agent-client-protocol"
+branch = "main"
+paths = ["schema/v1"]
+pin_file = "schema/COMMIT"
+code = ["schema/v1/", "tools/generate.py"]
+playbook = "AGENTS.md#updating-the-schema"
+
+[[watch]]
+name = "ACP v2 schema"
+type = "github-commits"
+repo = "agentclientprotocol/agent-client-protocol"
+branch = "main"
+paths = ["schema/v2"]
+pin_file = "schema/COMMIT"
+code = ["schema/v2/", "tools/generate.py"]
+playbook = "AGENTS.md#updating-the-schema"
+
+[[watch]]
+name = "ACP Rust SDK"
+type = "github-release"
+repo = "agentclientprotocol/rust-sdk"
+prefix = "v"
+pin = "v5.9.0"
+notes = "The behaviour reference, with its crate agent-client-protocol-http for the HTTP and WebSocket transports."
+
+[[watch]]
+name = "ACP TCK"
+type = "github-tag"
+repo = "agentclientprotocol/acp-tck"
+prefix = "v"
+pin_regex = { file = "tools/check.sh", pattern = 'acp-tck@(v[0-9.]+)' }
+code = ["tools/check.sh", "examples/echo_agent.blood"]
+
+[[watch]]
+name = "Blood"
+type = "github-release"
+repo = "anomalyco/blood"
+prefix = "v"
+include_prereleases = true
+pin_regex = { file = "package.blood", pattern = 'toolchain: "([^"]+)"' }
+notes = "No compatibility before 1.0: read the release's UPGRADE.md."
+
+[[tasks]]
+id = "check"
+name = "Every check, with the ACP TCK"
+kind = "verify"
+watch = "ACP TCK"
+cmd = "tools/check.sh"
+cadence = "14d"
+timeout = 600
+
+[[tasks]]
+id = "sync-schema"
+name = "Update the ACP schemas"
+kind = "sync"
+watch = "ACP v2 schema"
+playbook = "AGENTS.md#updating-the-schema"
+prompt = "Update acp-blood to the latest ACP v1 and v2 schemas following AGENTS.md, run tools/check.sh and update the Specs table."
+
+[[tasks]]
+id = "sync-blood"
+name = "Move to the latest Blood release"
+kind = "sync"
+watch = "Blood"
+prompt = "Set the toolchain in package.blood to the latest Blood release, apply its UPGRADE.md, run `blood pkg lock` and tools/check.sh."

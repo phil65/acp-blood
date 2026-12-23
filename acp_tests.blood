@@ -52,6 +52,7 @@ test "initialize comes first, once, and in a known version" {
     assert sent(mut a)?.contains("\"data\":{\"requested\":1,\"supported\":[2]}")
     a.peer.feed(HELLO)
     assert a.next() is .Some(.Call { call: .Initialize(_), .. })
+    a.reply(jsonrpc.Id.int(1), true)
     a.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\"}\n$HELLO")
     assert a.next() is .Some(.Call { call: .List(_), .. })
     assert a.next().is_none()
@@ -75,4 +76,22 @@ test "an unknown union member survives" {
     let b: acp.ContentBlock = std.json.decode(text)?
     assert b is .Other(u) && u.tag == "_vendor/thing"
     assert std.json.encode(b) == text
+}
+
+test "a refused initialize can be repeated, and nothing else is accepted before it succeeds" {
+    let a = acp.Agent.new()
+    a.peer.feed(HELLO)
+    assert a.next() is .Some(.Call { .. })
+    a.reject(jsonrpc.Id.int(1), jsonrpc.RpcError.internal_error("no"))
+    a.peer.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\"}\n$HELLO")
+    a.peer.output.clear()
+    assert a.next() is .Some(.Call { call: .Initialize(_), .. })
+    assert sent(mut a)?.contains("initialize first")
+}
+
+test "a later version with other fields is a version mismatch" {
+    let a = acp.Agent.new()
+    a.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":3,\"who\":1}}\n")
+    assert a.next().is_none()
+    assert sent(mut a)?.contains("\"data\":{\"requested\":3,\"supported\":[2]}")
 }

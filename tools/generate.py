@@ -2,6 +2,7 @@
 and `roundtrip.blood` (codec check) from the ACP v2 schema.
 
     python3 -I tools/generate.py [--check]
+    python3 -I tools/generate.py --fetch COMMIT    # another commit of the upstream schema first
 
 `tools/patch_fields.txt` lists the fields where an omitted key, `null` and a value mean three
 different things (`MaybeUndefined` in the Rust SDK); JSON Schema cannot say that.
@@ -10,11 +11,25 @@ different things (`MaybeUndefined` in the Rust SDK); JSON Schema cannot say that
 import json
 import re
 import sys
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = json.loads((ROOT / "schema/schema.unstable.json").read_text())
-META = json.loads((ROOT / "schema/meta.unstable.json").read_text())
+UPSTREAM = "https://raw.githubusercontent.com/agentclientprotocol/agent-client-protocol"
+
+
+def fetch(commit: str) -> None:
+    for name in ("v1/schema", "v1/meta", "v2/schema", "v2/meta"):
+        with urllib.request.urlopen(f"{UPSTREAM}/{commit}/schema/{name}.unstable.json") as r:
+            (ROOT / f"schema/{name}.unstable.json").write_bytes(r.read())
+    (ROOT / "schema/COMMIT").write_text(commit + "\n")
+
+
+if "--fetch" in sys.argv:
+    fetch(sys.argv[sys.argv.index("--fetch") + 1])
+COMMIT = (ROOT / "schema/COMMIT").read_text().strip()
+SCHEMA = json.loads((ROOT / "schema/v2/schema.unstable.json").read_text())
+META = json.loads((ROOT / "schema/v2/meta.unstable.json").read_text())
 DEFS = SCHEMA["$defs"]
 PATCH = set((ROOT / "tools/patch_fields.txt").read_text().split())
 VALUE = "std.json.Value"
@@ -115,6 +130,11 @@ class Field:
     def __init__(self, owner: str, key: str, p: dict, required: bool) -> None:
         self.key, self.name, self.doc = key, ident(key), p.get("description")
         self.type, null = base_type(p)
+        # Shapes the codecs would get wrong; none of them occurs in ACP so far.
+        assert not (required and null), f"{owner}.{key}: required and nullable"
+        for inner in (p.get("items"), p.get("additionalProperties")):
+            assert not isinstance(inner, dict) or not base_type(inner)[1], f"{owner}.{key}: nullable elements"
+        assert p.get("default") != {} or p.get("x-deserialize-default-on-error"), f"{owner}.{key}: strict default"
         self.lenient = bool(p.get("x-deserialize-default-on-error"))
         self.items = bool(p.get("x-deserialize-skip-invalid-items"))
         self.null_ok = bool(p.get("x-deserialize-default-on-null"))
@@ -218,6 +238,16 @@ SPAN = """        let start = std.json.skip_ws(bytes, at)
 """
 
 
+def envelope(name: str) -> set[str]:
+    """The keys other types write beside those of `name`, which is flattened into them."""
+    keys: set[str] = set()
+    for outer, d in DEFS.items():
+        for v in d.get("anyOf", []) + d.get("oneOf", []):
+            if outer != name and "properties" in v and ref({"allOf": v.get("allOf", [])}) == name:
+                keys |= {*v["properties"], *d.get("properties", {}), *envelope(outer)}
+    return keys
+
+
 def struct(name: str, d: dict, fields: list[Field], tail: tuple[str, str] | None = None) -> str:
     """`tail` is a union flattened into the object: (field name, type)."""
     out = doc(d.get("description")) + f"@derive(std.Eq)\npub struct {name} {{\n"
@@ -260,10 +290,16 @@ def tag_of(variants: list[dict]) -> str | None:
     return None
 
 
-def tagged(name: str, d: dict, variants: list[dict], base: list[str]) -> str:
+def tagged(name: str, d: dict, variants: list[dict], base: list[str], owner: str = "") -> str:
     key = tag_of(variants)
     assert key
     decl, put, read, null = "", "", "", ""
+    for v in variants:
+        payload = ref({"allOf": v.get("allOf", [])}) or ref(v)
+        mine = set(DEFS.get(payload or "", {}).get("properties", {}))
+        assert not mine & {key, *base}, f"{name}: {payload} repeats a field of its envelope"
+        assert not payload or set(v.get("properties", {})) <= {key}, f"{name}: {payload} with fields beside it"
+    assert sum("const" not in v.get("properties", {}).get(key, {}) and v.get("properties", {}).get(key, {}).get("type") != "string" for v in variants) < 2, name
     for v in variants:
         props = v.get("properties", {})
         const = props.get(key, {}).get("const")
@@ -288,7 +324,8 @@ def tagged(name: str, d: dict, variants: list[dict], base: list[str]) -> str:
             value = f".{variant}(acp.wire.decode<{payload}>(raw)?)"
         elif extra:
             ((k, p),) = extra.items()
-            t = base_type(p)[0]
+            t, optional = base_type(p)
+            assert k in v["required"] and not optional, f"{name}.{const}.{k}: optional"
             decl += f"    {variant}({t})\n"
             put += f"        .{variant}(v) => {{ {tagw}; acp.wire.field(mut out, mut at, mut first, {q(k)}, v) }}\n"
             value = f".{variant}(std.json.Cursor.new(raw).field({q(k)})?.decode<{t}>()?)"
@@ -303,7 +340,7 @@ def tagged(name: str, d: dict, variants: list[dict], base: list[str]) -> str:
     out += PUT.format(name=name) + f"    match x {{\n{put}    }}\n}}\n\n"
     body = SPAN + f"        let found = acp.wire.tag(raw, {q(key)})?\n"
     body += f"        at = end\n        let .Some(tag) = move found else {{ {'return ' + null if null else f'fail acp.wire.missing({q(key)})'} }}\n"
-    names = ", ".join(q(b) for b in base)
+    names = ", ".join(q(b) for b in dict.fromkeys([*base, *sorted(envelope(owner or name))]))
     body += f"        match tag {{\n{read}            _ => .Other(acp.wire.unknown(raw, move tag, [{names}])?),\n        }}\n"
     return out + impl(name, OBJECT_TO_JSON.format(name=name), body)
 
@@ -365,9 +402,10 @@ def generate_type(name: str, d: dict) -> str:
         if not variants:
             return struct(name, d, fields)
         if key is None:
+            assert {ref(v) for v in variants} == {"ElicitationSessionScope", "ElicitationRequestScope"}, name
             return struct(name, d, fields, ("scope", SCOPE)).replace("scope:", "r#scope:").replace("x.scope", "x.r#scope")
         kind = f"{name}Kind"
-        return struct(name, d, fields, ("kind", kind)) + tagged(kind, {}, variants, [f.key for f in fields])
+        return struct(name, d, fields, ("kind", kind)) + tagged(kind, {}, variants, [f.key for f in fields], name)
     if variants is None:
         return newtype(name, d)
     if all(v.get("type") == "string" for v in variants):
@@ -385,7 +423,7 @@ def generate_type(name: str, d: dict) -> str:
 
 
 def schema() -> str:
-    head = f"/// Types and JSON codecs of ACP v{META['version']} with its unstable parts.\n/// Generated by `tools/generate.py`; do not edit.\nnamespace acp\n\n"
+    head = f"/// Types and JSON codecs of ACP v{META['version']} with its unstable parts, from schema commit {COMMIT[:12]}.\n/// Generated by `tools/generate.py`; do not edit.\nnamespace acp\n\n"
     out = [head]
     out.append(untagged(SCOPE, {"description": "What an elicitation belongs to."},
                         [{"title": "session", "$ref": "#/$defs/ElicitationSessionScope"},

@@ -23,14 +23,18 @@ pub fn turn(mut c: acp.Client, cwd: str, prompt: str) -> str needs { std.sys.Clo
     let session = c.new_session(acp.NewSessionRequest { cwd: acp.AbsolutePath.new(cwd) })?.session_id
     let _ = c.prompt(acp.PromptRequest { session_id: session.clone(), prompt: [.Text(acp.TextContent { text: prompt.clone() })] })?
     let said = ""
+    let started = false
     while c.is_open() {
         let e = c.next(1_000_000_000)?
         if e is .Some(.Call { id, call: .RequestPermission(r) }) { c.reply(id, allow(r))? }
         if e is .Some(.Call { id, call }) && !(call is .RequestPermission(_)) { c.reject(id, jsonrpc.RpcError.method_not_found())? }
         if e is .Some(.Note(.Update(n))) {
+            if n.session_id != session { continue }
             match n.update {
                 .AgentMessageChunk(m) => if m.content is .Text(t) { said.push(t.text) }
-                .StateUpdate(.Idle(_)) => return said
+                .StateUpdate(.Running(_)) => started = true
+                // Being idle before the turn has begun does not end it.
+                .StateUpdate(.Idle(_)) => if started { return said }
                 _ => {}
             }
         }

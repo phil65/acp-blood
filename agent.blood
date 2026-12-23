@@ -16,16 +16,25 @@ pub enum AgentEvent {
 /// Queues messages for the client. They are written after each call of the handler.
 pub struct Agent {
     pub peer: Peer
+    /// How soon the handler wants to be woken, until [[serve]] has read it.
     priv wake: Option<u64>
-    /// An `initialize` has reached the handler.
+    /// The `initialize` the handler has not answered yet.
+    priv asked: Option<jsonrpc.Id>
+    /// An `initialize` has succeeded.
     priv ready: bool
     /// Another request has followed it, so it cannot be repeated.
     priv settled: bool
 }
 
-pub fn Agent.new() -> Agent { Agent { peer: Peer.new(), wake: .None, ready: false, settled: false } }
+pub fn Agent.new() -> Agent { Agent { peer: Peer.new(), wake: .None, asked: .None, ready: false, settled: false } }
 
-pub fn Agent.reply<T: std.Json>(mut a: Agent, id: jsonrpc.Id, result: T) { a.peer.respond(id, result) }
+pub fn Agent.reply<T: std.Json>(mut a: Agent, id: jsonrpc.Id, result: T) {
+    if a.asked is .Some(i) && i == id {
+        a.ready = true
+        a.asked = .None
+    }
+    a.peer.respond(id, result)
+}
 
 pub fn Agent.reject(mut a: Agent, id: jsonrpc.Id, e: jsonrpc.RpcError) { a.peer.reject(id, e) }
 
@@ -34,9 +43,9 @@ pub fn Agent.update(mut a: Agent, session: SessionId, move update: SessionUpdate
     a.update_session(UpdateSessionNotification { session_id: session.clone(), update: move update })
 }
 
-/// Asks for one [[AgentEvent.Wake]] when nothing has arrived for `ns` nanoseconds. A later call
-/// replaces an earlier one.
-pub fn Agent.wake_after(mut a: Agent, ns: u64) { a.wake = .Some(ns) }
+/// Asks for one [[AgentEvent.Wake]] in `ns` nanoseconds. The earliest wake asked for counts, so
+/// asking again on every event does not push it back.
+pub fn Agent.wake_after(mut a: Agent, ns: u64) { a.wake = .Some(std.num.min(ns, a.wake ?? ns)) }
 
 /// The error for a session this agent does not have, or no longer has open.
 pub fn session_not_found(id: SessionId) -> jsonrpc.RpcError {
@@ -57,7 +66,8 @@ pub fn Agent.next(mut a: Agent) -> Option<AgentEvent> {
                 }
             }
             .Notification(n) => {
-                // A notification has no answer, so a broken one is dropped.
+                // A notification has no answer, so a broken or early one is dropped.
+                if !a.ready { continue }
                 let note: Result<AgentNote, jsonrpc.RpcError> = try AgentNote.decode(n.method, n.params)
                 if move note is .Ok(x) { return .Some(.Note(move x)) }
             }
@@ -72,17 +82,22 @@ priv fn Agent.admit(mut a: Agent, r: jsonrpc.Request) -> AgentCall fails { jsonr
         if a.settled { fail jsonrpc.RpcError.invalid_request_msg("already initialized") }
         // Read on its own: another version may have other required fields.
         let asked: Option<ProtocolVersion> = asked_version(r.params ?? "{}")
-        if asked is .Some(v) && v.value < VERSION {
-            fail jsonrpc.RpcError.with_data(ErrorCode.UNSUPPORTED_PROTOCOL_VERSION, "unsupported protocol version ${v.value}",
-                UnsupportedProtocolVersionErrorData { requested: v, supported: [ProtocolVersion { value: VERSION }] })
-        }
-        let call = AgentCall.decode(r.method, r.params)?
-        a.ready = true
-        return call
+        if asked is .Some(v) && v.value < VERSION { fail unsupported(v) }
+        let call: Result<AgentCall, jsonrpc.RpcError> = try AgentCall.decode(r.method, r.params)
+        // A later version may be one this library cannot read.
+        if call.is_err() && asked is .Some(v) && v.value > VERSION { fail unsupported(v) }
+        let c = (move call)?
+        a.asked = .Some(r.id.clone())
+        return c
     }
     if !a.ready { fail jsonrpc.RpcError.invalid_request_msg("initialize first") }
     a.settled = true
     AgentCall.decode(r.method, r.params)?
+}
+
+priv fn unsupported(v: ProtocolVersion) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.with_data(ErrorCode.UNSUPPORTED_PROTOCOL_VERSION, "unsupported protocol version ${v.value}",
+        UnsupportedProtocolVersionErrorData { requested: v, supported: [ProtocolVersion { value: VERSION }] })
 }
 
 priv fn asked_version(params: str) -> Option<ProtocolVersion> {
@@ -92,13 +107,16 @@ priv fn asked_version(params: str) -> Option<ProtocolVersion> {
 }
 
 /// Runs an agent on stdin and stdout until the client closes stdin. All of it happens on the
-/// calling thread; a second one only waits for input, so `on` may take its time.
-pub fn serve<S>(mut state: S, on: (mut S, move AgentEvent, mut Agent) -> ()) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(64)
+/// calling thread; a second one only reads stdin, so that the client never waits for this agent while
+/// this agent waits for the client. If stdout breaks, this fails once stdin has closed as well.
+pub fn serve<S>(mut state: S, on: (mut S, move AgentEvent, mut Agent) -> ()) needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move input)
     scope {
-        let reader = fork { read_stdin(input) }
-        defer std.tasks.Task.join(move reader)
+        let reader = fork { read_stdin(input)? }
+        defer joined(move reader)?
+        // When the agent should wake, on the clock.
+        let due: Option<u64> = .None
         let a = Agent.new()
         let open = true
         while open {
@@ -107,12 +125,17 @@ pub fn serve<S>(mut state: S, on: (mut S, move AgentEvent, mut Agent) -> ()) nee
                 a.flush()?
             }
             a.flush()?
-            match input.recv_timeout(a.wake ?? std.u64.MAX) {
+            let now = std.sys.Clock.now()
+            if a.wake is .Some(ns) { due = .Some(std.num.min(now + ns, due ?? std.u64.MAX)) }
+            a.wake = .None
+            if due is .Some(t) && t <= now {
+                due = .None
+                on(mut state, .Wake, mut a)
+                continue
+            }
+            match input.recv_timeout(if due is .Some(t) { t - now } else { std.u64.MAX }) {
                 .Ok(bytes) => a.peer.feed(bytes)
-                .Err(.Timeout) => {
-                    a.wake = .None
-                    on(mut state, .Wake, mut a)
-                }
+                .Err(.Timeout) => {}
                 .Err(_) => open = false
             }
         }
@@ -125,14 +148,16 @@ priv fn Agent.flush(mut a: Agent) needs { std.sys.Stdio } fails { std.sys.IoErro
     a.peer.output.clear()
 }
 
-priv fn read_stdin(out: std.sync.Channel<Vec<u8>>) needs { std.sys.Stdio } {
+priv fn read_stdin(out: std.sync.Channel<Vec<u8>>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     defer std.sync.Channel.close(out)
     let chunk = std.bytes.Bytes.new()
     loop {
         chunk.clear()
-        let n: u64 = std.sys.Stdio.read_in(mut chunk) ?? 0
+        let n: u64 = std.sys.Stdio.read_in(mut chunk)?
         if n == 0 { return }
         if out.send(chunk.view_of().to_vec()).is_err() { return }
         continue
     }
 }
+
+priv fn joined(move t: std.tasks.Task<(), std.sys.IoError>) needs { std.tasks.Tasks } fails { std.sys.IoError } { std.tasks.Task.join(move t)? }

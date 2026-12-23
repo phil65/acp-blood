@@ -5,7 +5,10 @@ namespace acp
 /// The protocol version these types describe.
 pub const VERSION: u16 = 2
 
-const LIMITS: jsonrpc.Options = jsonrpc.Options { max_payload_bytes: 268_435_456, max_batch_len: 1 }
+/// The longest accepted line, in bytes.
+const MAX_LINE: u64 = 268_435_456
+
+const LIMITS: jsonrpc.Options = jsonrpc.Options { max_payload_bytes: MAX_LINE, max_batch_len: 1 }
 
 pub struct Peer {
     priv input: std.bytes.Bytes
@@ -13,13 +16,15 @@ pub struct Peer {
     priv from: u64
     /// No newline lies between `from` and here.
     priv scanned: u64
+    /// The line being read is too long; the rest of it is dropped.
+    priv skipping: bool
     /// Lines waiting to be written to the other side.
     pub output: std.bytes.Bytes
     priv next_id: i64
 }
 
 pub fn Peer.new() -> Peer {
-    Peer { input: std.bytes.Bytes.new(), from: 0, scanned: 0, output: std.bytes.Bytes.new(), next_id: 1 }
+    Peer { input: std.bytes.Bytes.new(), from: 0, scanned: 0, skipping: false, output: std.bytes.Bytes.new(), next_id: 1 }
 }
 
 /// Adds bytes as they came from the other side, cut anywhere.
@@ -65,10 +70,23 @@ priv fn Peer.next_line(mut p: Peer) -> Option<(u64, u64)> {
         let end = p.scanned
         while end < n && p.input.view_of()[end] != '\n' { end += 1 }
         p.scanned = end
-        if end == n { return .None }
+        if end == n {
+            if end - p.from > MAX_LINE {
+                if !p.skipping { p.reject(.Null, jsonrpc.RpcError.invalid_request_msg("the message is too long")) }
+                p.skipping = true
+                p.input.clear()
+                p.from = 0
+                p.scanned = 0
+            }
+            return .None
+        }
         let from = p.from
         p.from = end + 1
         p.scanned = end + 1
+        if p.skipping {
+            p.skipping = false
+            continue
+        }
         if std.json.skip_ws(p.input.view_of()[from..end], 0) < end - from { return .Some((from, end)) }
         continue
     }

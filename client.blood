@@ -52,12 +52,13 @@ pub fn Client.is_open(c: Client) -> bool { c.open || c.waiting.len() > 0 }
 
 /// The next event, or `.None` after `timeout_ns` or once the agent has closed its stdout.
 pub fn Client.next(mut c: Client, timeout_ns: u64) -> Option<ClientEvent> needs { std.sys.Clock } fails { std.sys.IoError } {
+    c.flush()?
     if c.waiting.len() > 0 { return (try c.waiting.remove(0)).ok() }
     let start = std.sys.Clock.now()
     loop {
+        let found = c.take()
         c.flush()?
-        if c.take() is .Some(e) { return .Some(e.clone()) }
-        c.flush()?
+        if found.is_some() { return move found }
         let spent = std.sys.Clock.now() - start
         if !c.open || spent > timeout_ns || !c.read(timeout_ns - spent)? { return .None }
         continue
@@ -72,13 +73,25 @@ pub fn Client.send<P: std.Json>(mut c: Client, method: str, params: P) -> jsonrp
 }
 
 /// Sends a request and waits for its result. The typed methods, such as [[Client.new_session]],
-/// use this; it also reaches extension methods.
+/// use this; it also reaches extension methods. The agent's own requests are only kept for
+/// [[Client.next]] meanwhile, so use [[Client.call_serving]] when the agent may need an answer first.
 pub fn Client.call<P: std.Json, R: std.Json>(mut c: Client, method: str, params: P) -> R fails { CallError, std.sys.IoError } {
+    c.call_serving<P, R, std.sys.IoError>(method, params) { mut own, move e => own.waiting.push(move e) }?
+}
+
+/// [[Client.call]] that hands `on` everything else that arrives before the answer.
+pub fn Client.call_serving<P: std.Json, R: std.Json, E>(
+    mut c: Client, method: str, params: P, on: (mut Client, move ClientEvent) -> () fails E,
+) -> R fails { CallError, std.sys.IoError, E } {
     let id = c.send(method, params)?
     loop {
         while c.take() is .Some(e) {
-            if e is .Reply(r) && r.id == id { return result_of<R>(r)? }
-            c.waiting.push(e.clone())
+            if e is .Reply(r) && (r.id == id || (r.id is .Null && r.outcome is .Error(_))) {
+                // An error without an ID is about a message the agent could not read.
+                c.flush()?
+                return result_of<R>(r)?
+            }
+            on(mut c, e.clone())?
         }
         c.flush()?
         if !c.open { fail CallError.Closed }
