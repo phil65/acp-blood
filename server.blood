@@ -153,7 +153,7 @@ pub fn serve<S>(
                 on(mut v.state, .Wake, mut v.agent)
             }
             while v.agent.next() is .Some(e) { on(mut v.state, e.clone(), mut v.agent) }
-            if v.agent.take_wake() is .Some(ns) { v.due = .Some(std.num.min(now + ns, v.due ?? std.u64.MAX)) }
+            if v.agent.take_wake() is .Some(ns) { v.due = .Some(std.num.min(now + std.num.min(ns, std.u64.MAX - now), v.due ?? std.u64.MAX)) }
             if v.due is .Some(t) { timeout = std.num.min(timeout, t - std.num.min(t, now)) }
             v.route()
             if v.seen == 0 || v.is_read() { v.seen = now }

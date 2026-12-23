@@ -143,7 +143,7 @@ pub fn serve<S>(mut state: S, versions: [u16], on: (mut S, move AgentEvent, mut 
             }
             flush(mut a.peer)?
             let now = std.sys.Clock.now()
-            if a.take_wake() is .Some(ns) { due = .Some(std.num.min(now + ns, due ?? std.u64.MAX)) }
+            if a.take_wake() is .Some(ns) { due = .Some(std.num.min(now + std.num.min(ns, std.u64.MAX - now), due ?? std.u64.MAX)) }
             if due is .Some(t) && t <= now {
                 due = .None
                 on(mut state, .Wake, mut a)

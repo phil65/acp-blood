@@ -26,6 +26,7 @@ name = "ACP Rust SDK"
 type = "github-release"
 repo = "agentclientprotocol/rust-sdk"
 prefix = "v"
+include_prereleases = false
 pin = "v5.10.0"
 code = ["server.blood", "remote.blood", "message.blood", "proxy.blood"]
 notes = "The behaviour reference, with its crate agent-client-protocol-http for the HTTP and WebSocket transports and its conductor."
