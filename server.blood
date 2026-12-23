@@ -16,12 +16,16 @@ pub struct Options {
     pub beat_ns: u64 = 15_000_000_000
     /// How long an unused HTTP connection stays open.
     pub idle_ns: u64 = 300_000_000_000
+    /// How long an ACP connection over HTTP lives on when the client sends nothing and reads no stream.
+    pub abandon_ns: u64 = 600_000_000_000
 }
 
 /// How much may wait for a client that does not read, in bytes; then its connection ends.
 const MAX_WAITING: u64 = 268_435_456
 /// How much is handed to a socket ahead of what it takes.
 const AHEAD: u64 = 1_048_576
+/// How long the last words for a client that does not read are kept.
+const STUCK: u64 = 30_000_000_000
 /// How many streams a client may open for sessions the agent has not named yet.
 const MAX_EARLY: u64 = 16
 
@@ -41,6 +45,8 @@ priv struct Live<S> {
     first: Option<jsonrpc.Id>
     /// Its answer, and whether it is a result.
     answer: Option<(str, bool)>
+    /// When the client was last there, on the clock; 0 stands for now.
+    seen: u64
     gone: bool
 }
 
@@ -49,6 +55,9 @@ priv struct Stream {
     /// The token of the connection that reads it, or 0.
     reader: u64 = 0
     lines: Vec<str> = Vec.new()
+    /// How many of `lines` have been taken.
+    taken: u64 = 0
+    /// The length of the others.
     size: u64 = 0
     /// The agent has named the session.
     known: bool = false
@@ -62,8 +71,8 @@ priv struct Route { id: jsonrpc.Id, session: Option<str>, method: str }
 /// What a socket is used for.
 priv enum Use {
     Requests
-    /// The `initialize` of connection `n` is with the agent.
-    Waiting { n: u64, keep: bool }
+    /// The `initialize` of connection `n` is with the agent. `extra` goes into the head of the answer.
+    Waiting { n: u64, keep: bool, extra: str }
     Events { n: u64 }
     Socket { n: u64, frames: acp.net.Frames }
     /// Only what is queued still goes out. `linger` waits for the client to close, so that it can read the answer.
@@ -84,6 +93,8 @@ priv struct Link {
     again: bool = false
     /// When something last happened, on the clock.
     at: u64
+    /// How much had gone out then.
+    moved: u64 = 0
 }
 
 /// A whole request; `len` is how much of the input it takes up.
@@ -120,8 +131,8 @@ pub fn serve<S>(
                 .Ok(l) => {
                     if l.again || ready.contains(l.wire.token) {
                         l.again = false
-                        l.at = now
-                        l.wire.fill()
+                        if !(l.use is .Last { .. }) { l.at = now }
+                        if !l.wire.paused { l.wire.fill() }
                         let read = try l.read(options, versions, mut lives, mut count, fresh)
                         if read.is_err() { l.use = .Last { linger: false } }
                     }
@@ -144,6 +155,8 @@ pub fn serve<S>(
             if v.agent.take_wake() is .Some(ns) { v.due = .Some(std.num.min(now + ns, v.due ?? std.u64.MAX)) }
             if v.due is .Some(t) { timeout = std.num.min(timeout, t - std.num.min(t, now)) }
             v.route()
+            if v.seen == 0 || v.is_read() { v.seen = now }
+            if now - v.seen > options.abandon_ns { v.gone = true }
             served.push(move v)
         }
         lives = move served
@@ -212,7 +225,7 @@ priv fn open<S>(mut lives: Vec<Live<S>>, mut count: u64, versions: [u16], fresh:
     count += 1
     lives.push(Live {
         n: count, id: acp.net.uuid()?, agent: acp.Agent.new(versions), state: fresh(), due: .None,
-        streams: [Stream { session: .None, known: true }], routes: Vec.new(), first: .None, answer: .None, gone: false,
+        streams: [Stream { session: .None, known: true }], routes: Vec.new(), first: .None, answer: .None, seen: 0, gone: false,
     })
     lives.len() - 1
 }
@@ -224,6 +237,8 @@ priv fn Link.read<S>(mut l: Link, options: Options, versions: [u16], mut lives: 
     // Moved out and put back, so that half a WebSocket message is not copied each time.
     match std.mem.replace(mut l.use, .Requests) {
         .Requests => while l.use is .Requests {
+            // The client has to read its answers before it gets more of them.
+            if l.wire.pending() >= AHEAD { l.wire.paused = true; return }
             let .Some(r) = l.request(options) else { return }
             l.answer(r, options, versions, mut lives, mut count, fresh)?
         }
@@ -235,7 +250,7 @@ priv fn Link.read<S>(mut l: Link, options: Options, versions: [u16], mut lives: 
             l.use = if f.is_closing() { .Last { linger: false } } else { .Socket { n, frames: f } }
         }
         // Nothing to say while an answer is due; more requests wait in the buffer.
-        .Waiting { n, keep } => l.use = .Waiting { n, keep }
+        .Waiting { n, keep, extra } => l.use = .Waiting { n, keep, extra }
         other => {
             l.use = other
             l.wire.input.clear()
@@ -357,10 +372,10 @@ priv fn Link.answer<S>(mut l: Link, r: Request, options: Options, versions: [u16
 
 priv fn same(a: Option<str>, b: str) -> bool { a is .Some(x) && x.trim().eq_ignore_ascii_case(b) }
 
-/// The connection a request names, or the status to answer with.
+/// The connection a request names, or the status to answer with. That of a WebSocket takes no requests.
 priv fn Link.live_of<S>(l: Link, head: http.RequestHead, lives: Vec<Live<S>>) -> Result<u64, u16> {
     let .Some(id) = l.header(head, "acp-connection-id") else { return .Err(400) }
-    for i in 0..lives.len() { if lives[i].id == id && !lives[i].gone { return .Ok(i) } }
+    for i in 0..lives.len() { if lives[i].id == id && !lives[i].gone && lives[i].streams[0].session != .Some(SOCKET) { return .Ok(i) } }
     .Err(404)
 }
 
@@ -372,7 +387,9 @@ priv fn Link.post<S>(mut l: Link, r: Request, extra: str, versions: [u16], mut l
 {
     let keep = r.head.keep_alive
     let plain = "$TEXT$extra"
-    if !(l.header(r.head, "content-type") ?? "").starts_with("application/json") {
+    let kind = l.header(r.head, "content-type") ?? ""
+    if (try kind.split_once(";")) is .Ok(p) { kind = p.before.clone() }
+    if !same(.Some(kind), "application/json") {
         l.respond(415, plain, "Content-Type must be application/json", keep)
         return
     }
@@ -386,13 +403,14 @@ priv fn Link.post<S>(mut l: Link, r: Request, extra: str, versions: [u16], mut l
         let i = open(mut lives, mut count, versions, fresh)?
         lives[i].first = .Some(id.clone())
         lives[i].agent.peer.feed_message(text)
-        l.use = .Waiting { n: lives[i].n, keep }
+        l.use = .Waiting { n: lives[i].n, keep, extra: extra.clone() }
         return
     }
     let i: u64 = match l.live_of(r.head, lives) {
         .Ok(i) => i
         .Err(status) => { l.respond(status, plain, missing(status), keep); return }
     }
+    lives[i].seen = 0
     let named = l.header(r.head, "acp-session-id")
     let routed: Result<str, str> = match seen {
         .Request { method, params, .. } => routed(text, method, params, named)
@@ -447,7 +465,7 @@ priv fn with_session(text: str, params: Option<str>, session: str) -> Result<str
 priv fn Link.events<S>(mut l: Link, r: Request, extra: str, mut lives: Vec<Live<S>>) {
     let keep = r.head.keep_alive
     let plain = "$TEXT$extra"
-    if !(l.header(r.head, "accept") ?? "").contains("text/event-stream") {
+    if !std.text.lower(l.header(r.head, "accept") ?? "").contains("text/event-stream") {
         l.respond(406, plain, "client must accept text/event-stream", keep)
         return
     }
@@ -459,8 +477,7 @@ priv fn Link.events<S>(mut l: Link, r: Request, extra: str, mut lives: Vec<Live<
     let at = lives[i].stream(session) ?? {
         let early: u64 = 0
         for s in lives[i].streams { if !s.known { early += 1 } }
-        // A WebSocket's connection has no streams to read here.
-        if early >= MAX_EARLY || lives[i].streams[0].session == .Some(SOCKET) { l.respond(404, plain, "unknown Acp-Session-Id", keep); return }
+        if early >= MAX_EARLY { l.respond(404, plain, "unknown Acp-Session-Id", keep); return }
         lives[i].streams.push(Stream { session: session.clone() })
         lives[i].streams.len() - 1
     }
@@ -484,22 +501,35 @@ priv fn Link.upgrade<S>(mut l: Link, r: Request, extra: str, versions: [u16], mu
     lives[i].streams[0].reader = l.wire.token
     l.wire.output.push_str("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n${extra}acp-connection-id: ${lives[i].id}\r\nsec-websocket-accept: ${http.websocket_accept_key(key)}\r\n\r\n")
     l.use = .Socket { n: lives[i].n, frames: acp.net.Frames.new(false) }
+    // Its first messages may be here already.
+    l.again = true
 }
 
 /// Hands over what the agent has for this client. `false` ends the HTTP connection.
 priv fn Link.write<S>(mut l: Link, options: Options, mut lives: Vec<Live<S>>, now: u64) -> bool needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
     l.wire.flush()
-    if l.wire.ended { return false }
+    if l.wire.broken { return false }
+    // A client that has said all it will still gets its answers, but nothing that is yet to come.
+    if l.wire.ended && (l.wire.is_flushed() || !(l.use is .Requests || l.use is .Last { .. })) { return false }
+    if l.wire.moved != l.moved {
+        l.moved = l.wire.moved
+        l.at = now
+    }
     let quiet = now - std.num.min(l.at, now)
     match l.use {
-        .Requests => quiet < options.idle_ns
-        .Waiting { n, keep } => {
+        .Requests => {
+            if l.wire.paused && l.wire.pending() < AHEAD {
+                l.wire.paused = false
+                l.again = true
+            }
+            quiet < options.idle_ns
+        }
+        .Waiting { n, keep, extra } => {
             // Requests sent behind it wait, but not without limit.
             if l.wire.input.len() > options.max_body + 65_536 { return false }
             let .Some(i) = find(lives, n) else { return false }
             if lives[i].answer is .Some(a) {
                 let (body, ok) = a
-                let extra = cors(options, .None)
                 let id: str = if ok { "acp-connection-id: ${lives[i].id}\r\n" } else { "" }
                 l.respond(200, "$JSON$extra$id", body, keep)
                 lives[i].answer = .None
@@ -511,12 +541,11 @@ priv fn Link.write<S>(mut l: Link, options: Options, mut lives: Vec<Live<S>>, no
         .Events { n } => {
             let .Some(i) = numbered(lives, n) else { return false }
             let .Some(at) = lives[i].read_by(l.wire.token) else { return false }
-            while l.wire.pending() < AHEAD && lives[i].streams[at].lines.len() > 0 {
-                for line in lives[i].streams[at].take() {
-                    l.wire.output.push_str("data: ")
-                    l.wire.output.push_str(line)
-                    l.wire.output.push_str("\n\n")
-                }
+            while l.wire.pending() < AHEAD {
+                let .Some(line) = lives[i].streams[at].take() else { break }
+                l.wire.output.push_str("data: ")
+                l.wire.output.push_str(line)
+                l.wire.output.push_str("\n\n")
                 l.at = now
             }
             if quiet >= options.beat_ns { l.wire.output.push_str(":\n\n"); l.at = now }
@@ -530,12 +559,13 @@ priv fn Link.write<S>(mut l: Link, options: Options, mut lives: Vec<Live<S>>, no
                 l.use = .Last { linger: true }
                 return true
             }
-            while l.wire.pending() < AHEAD && lives[i].streams[0].lines.len() > 0 {
-                for line in lives[i].streams[0].take() { frames.send_text(mut l.wire, line)? }
+            while l.wire.pending() < AHEAD {
+                let .Some(line) = lives[i].streams[0].take() else { break }
+                frames.send_text(mut l.wire, line)?
             }
             true
         }
-        .Last { linger } => !(l.wire.is_flushed() && (!linger || quiet > 1_000_000_000))
+        .Last { linger } => quiet < STUCK && !(l.wire.is_flushed() && (!linger || quiet > 1_000_000_000))
     }
 }
 
@@ -565,6 +595,11 @@ priv fn Live.read_by<S>(v: Live<S>, token: u64) -> Option<u64> {
     .None
 }
 
+priv fn Live.is_read<S>(v: Live<S>) -> bool {
+    for s in v.streams { if s.reader != 0 { return true } }
+    false
+}
+
 /// [[Live.stream]], or else the one that is over.
 priv fn Live.any_stream<S>(v: Live<S>, session: str) -> Option<u64> {
     let found = v.stream(.Some(session.clone()))
@@ -584,7 +619,18 @@ priv fn Live.known<S>(mut v: Live<S>, session: str) -> u64 {
     i
 }
 
-priv fn Stream.take(mut s: Stream) -> Vec<str> { s.size = 0; std.mem.replace(mut s.lines, Vec.new()) }
+/// The oldest line that is still here.
+priv fn Stream.take(mut s: Stream) -> Option<str> {
+    if s.taken == s.lines.len() { return .None }
+    let line = std.mem.replace(mut s.lines[s.taken], "")
+    s.taken += 1
+    s.size -= line.len()
+    if s.taken == s.lines.len() {
+        s.lines.clear()
+        s.taken = 0
+    }
+    .Some(line)
+}
 
 /// Sorts what the agent has written into the streams.
 priv fn Live.route<S>(mut v: Live<S>) {

@@ -156,3 +156,22 @@ test "a message with line breaks is one message" {
     p.feed_message("{\n\"jsonrpc\": \"2.0\",\r\n\"method\": \"a\\nb\"\n}")
     assert p.next() is .Some(.Notification(n)) && n.method == "a\nb"
 }
+
+test "a line break is a space between tokens and an error in a string" {
+    let p = acp.Peer.new()
+    p.feed_message("{\n\"jsonrpc\":\"2.0\",\n\"method\":\"a\\\"b\"\n}")
+    assert p.next() is .Some(.Notification(n)) && n.method == "a\"b"
+    p.feed_message("{\"jsonrpc\":\"2.0\",\"method\":\"a\nb\"}")
+    assert p.next().is_none() && p.output.to_str()?.contains("-32700")
+}
+
+test "while initialize has no answer, nothing else is accepted" {
+    let a = acp.Agent.new([1, 2])
+    a.peer.feed(HELLO)
+    assert a.next().is_some()
+    a.peer.feed(asks(1, ""))
+    assert a.next().is_none()
+    assert sent(mut a)?.contains("wait for the answer")
+    a.reply(jsonrpc.Id.int(1), true)
+    assert a.version == 2
+}

@@ -4,6 +4,7 @@
 ///
 /// With `--v1` it knows only v1. With `--http PORT` it serves HTTP and WebSocket on this machine at
 /// `/acp` instead of stdio, and prints the port, which is free to choose for the system when it is 0.
+/// An origin after it, such as `https://example.org`, lets the pages of that site in.
 ///
 /// Prompts it treats specially: `wait` runs until it is cancelled, and `ask` asks for permission.
 namespace acp.echo
@@ -245,12 +246,14 @@ pub fn main() fails { std.sys.IoError } {
         let versions: Vec<u16> = [1, 2]
         let args = std.os.args()
         if args.contains("--v1") { versions = [1] }
+        let options = acp.server.Options {}
+        if args.len() > 2 && args[args.len() - 3] == "--http" { options.origins.push(args.pop() ?? "") }
         if args.len() > 1 && args[args.len() - 2] == "--http" {
             let port = std.num.parse_u16(args[args.len() - 1]) ?? fail std.sys.io(.Invalid, "the port is no number")
             let listener = http.listen_on(0x7f00_0001, port)?
             defer std.sys.Net.close(move listener) ?? ()
             std.sys.Stdio.write_out("${std.sys.Net.local_port(listener)?}\n")?
-            acp.server.serve(listener, acp.server.Options {}, versions, || State {}) { mut s, move e, mut a => s.on(e, mut a) }?
+            acp.server.serve(listener, options, versions, || State {}) { mut s, move e, mut a => s.on(e, mut a) }?
             return
         }
         acp.serve(mut state, versions) { mut s, move e, mut a => s.on(e, mut a) }?

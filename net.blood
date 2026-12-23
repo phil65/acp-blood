@@ -14,15 +14,22 @@ pub struct Wire {
     pub output: std.bytes.Bytes
     /// How much of `output` is out.
     priv sent: u64
-    /// The other side has closed it, or it broke. Input that came before is still there.
+    /// The other side sends no more. Input that came before is still there.
     pub ended: bool
+    /// Nothing can be sent any more.
+    pub broken: bool
+    /// Not to be read for now.
+    pub paused: bool
+    /// How many bytes have gone out in all.
+    pub moved: u64
     /// Its token in the [[Watch]], and whether that waits for it to take more output.
     pub token: u64
+    priv reading: bool
     priv writing: bool
 }
 
 priv fn Wire.new(move link: http.Duplex) -> Wire {
-    Wire { link: .Some(link), input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), sent: 0, ended: false, token: 0, writing: false }
+    Wire { link: .Some(link), input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), sent: 0, ended: false, broken: false, paused: false, moved: 0, token: 0, reading: true, writing: false }
 }
 
 /// Puts back the link that [[Wire.fill]] and [[Wire.flush]] take out to use.
@@ -30,22 +37,23 @@ priv fn Wire.put(mut w: Wire, move d: http.Duplex) needs { std.sys.Net } {
     if std.mem.replace(mut w.link, .Some(d)) is .Some(old) { old.close() }
 }
 
-/// Reads what is there. `ended` tells whether more can come.
+/// Reads some of what is there; the poller tells when there is more. `ended` tells whether more can come.
 pub fn Wire.fill(mut w: Wire) needs { std.sys.Net } {
     let .Some(d) = std.mem.replace(mut w.link, .None) else { return }
-    // Bounded, so that one busy peer does not keep the others waiting. TLS holds back what the
-    // poller cannot see, so that has to be read in full.
-    let rounds: u64 = 0
-    while !w.ended && (rounds < 64 || !d.needs_recv()) {
+    // Only a little, so that one busy peer does not keep the others waiting, and because each
+    // message that is taken from `input` moves the rest. TLS holds back what the poller cannot
+    // see, so that has to be read in full.
+    let first = true
+    while !w.ended && (first || !d.needs_recv()) {
         let (next, flow) = http.Duplex.read(move d, mut w.input, READ)
         d = move next
         match flow {
             .Moved { .. } => {}
             .Blocked => break
             .Ended => w.ended = true
-            .Failed { .. } => w.ended = true
+            .Failed { .. } => { w.ended = true; w.broken = true }
         }
-        rounds += 1
+        first = false
     }
     w.put(move d)
 }
@@ -53,14 +61,14 @@ pub fn Wire.fill(mut w: Wire) needs { std.sys.Net } {
 /// Writes what the other side takes.
 pub fn Wire.flush(mut w: Wire) needs { std.sys.Net } {
     let .Some(d) = std.mem.replace(mut w.link, .None) else { return }
-    while !w.ended && w.sent < w.output.len() {
+    while !w.broken && w.sent < w.output.len() {
         let (next, flow) = http.Duplex.write(move d, w.output.view_of()[w.sent..std.num.min(w.sent + READ, w.output.len())])
         d = move next
         match flow {
-            .Moved { n } => w.sent += n
+            .Moved { n } => { w.sent += n; w.moved += n }
             .Blocked => break
-            .Ended => w.ended = true
-            .Failed { .. } => w.ended = true
+            .Ended => w.broken = true
+            .Failed { .. } => w.broken = true
         }
     }
     if w.sent == w.output.len() {
@@ -70,10 +78,10 @@ pub fn Wire.flush(mut w: Wire) needs { std.sys.Net } {
         w.output.consume(w.sent)
         w.sent = 0
     }
-    if !w.ended && d.wants_write() {
+    if !w.broken && d.wants_write() {
         let (next, flushed) = http.Duplex.flush(move d)
         d = move next
-        if flushed is .Failed { .. } { w.ended = true }
+        if flushed is .Failed { .. } { w.broken = true }
     }
     w.put(move d)
 }
@@ -137,13 +145,16 @@ pub fn Watch.waker(mut w: Watch) -> std.sys.Waker fails { std.sys.IoError } { w.
 /// Flushes `wire` and waits for it to take the rest, if any is left.
 pub fn Watch.update(mut w: Watch, mut wire: Wire) needs { std.sys.Net, std.sys.Poll } {
     wire.flush()
-    let writing = !wire.ended && !wire.is_flushed()
-    if writing == wire.writing { return }
+    let writing = !wire.broken && !wire.is_flushed()
+    // The end of the input would be reported over and over.
+    let reading = !wire.ended && !wire.paused
+    if (writing == wire.writing && reading == wire.reading) || !(writing || reading) { return }
     wire.writing = writing
+    wire.reading = reading
     let raw: i32 = if wire.link is .Some(d) { d.fd() } else { return }
-    let want = if writing { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let want = if !writing { std.sys.Interest.of(.Readable) } else if reading { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Writable) }
     let changed = try std.sys.Poll.modify(mut w.poll, raw, std.sys.Token { raw: wire.token }, want)
-    if changed.is_err() { wire.ended = true }
+    if changed.is_err() { wire.broken = true }
 }
 
 /// Stops waiting for `wire` and closes it.
@@ -166,24 +177,30 @@ pub fn Watch.wait(mut w: Watch, timeout_ns: u64) -> Vec<u64> needs { std.sys.Pol
 pub fn Watch.dial(mut w: Watch, url: http.Url, timeout_ns: u64, roots: Option<tls.TrustStore>) -> Wire
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
 {
-    let addresses: Vec<str> = try { http.HostLookup.resolve(url.host)? } catch { e => fail std.sys.io(.NotFound, "cannot resolve ${url.host}: $e") }
+    let host = bare(url.host)
+    let addresses: Vec<str> = try { http.HostLookup.resolve(host)? } catch { e => fail std.sys.io(.NotFound, "cannot resolve $host: $e") }
     let deadline = std.sys.Clock.now() + timeout_ns
-    let last = std.sys.io(.NotFound, "${url.host} has no IPv4 address")
+    let last = std.sys.io(.NotFound, "$host has no address")
     for a in addresses {
-        let .Some(.V4 { addr }) = http.parse_ip(a) else { continue }
-        let left = deadline - std.num.min(std.sys.Clock.now(), deadline)
+        let ip = std.sys.IpAddr.parse(a) ?? continue
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, "$host:${url.port}") }
+        let left = deadline - now
         let limit = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
-        let got = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), url.port), .Some(limit))
+        let got = try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, url.port), .Some(limit))
         match move got {
             .Ok(fd) => {
                 if !(url.scheme is .Https) { return w.adopt(move fd)? }
-                return w.secure(move fd, url.host, deadline, roots)?
+                return w.secure(move fd, host, deadline, roots)?
             }
-            .Err(e) => last = std.sys.io(e.kind, "${url.host}:${url.port}")
+            .Err(e) => last = std.sys.io(e.kind, "$host:${url.port}")
         }
     }
     fail last
 }
+
+/// The host without the brackets that an IPv6 address has in a URL.
+priv fn bare(host: str) -> str { if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() } }
 
 /// The TLS handshake.
 priv fn Watch.secure(mut w: Watch, move fd: std.os.Fd, host: str, deadline: u64, roots: Option<tls.TrustStore>) -> Wire
@@ -239,9 +256,14 @@ pub struct Frames {
     priv parts: Option<std.bytes.Bytes>
     /// A close frame is on its way.
     priv closing: bool
+    /// The other side has broken the protocol in the way that this close code names, or 0.
+    pub fault: u16
 }
 
-pub fn Frames.new(client: bool) -> Frames { Frames { client, parts: .None, closing: false } }
+/// How much may wait to go out before pings get no answer any more. Only the latest needs one.
+const PONGS: u64 = 65_536
+
+pub fn Frames.new(client: bool) -> Frames { Frames { client, parts: .None, closing: false, fault: 0 } }
 
 /// The next text message in what `w` has read. Answers pings, skips binary messages, and ends the
 /// connection when the other side closes it or breaks the protocol.
@@ -249,24 +271,24 @@ pub fn Frames.next(mut f: Frames, mut w: Wire) -> Option<str> needs { std.sys.Ra
     while !f.closing {
         match http.ws_decode_frame(w.input.view_of(), MAX_MESSAGE) {
             .Incomplete => return .None
-            .TooLarge { .. } => f.end(mut w, 1009)?
-            .Malformed => f.end(mut w, 1002)?
+            .TooLarge { .. } => f.blame(mut w, 1009)?
+            .Malformed => f.blame(mut w, 1002)?
             .Frame { frame, consumed } => {
                 w.input.consume(consumed)
-                if frame.masked == f.client { f.end(mut w, 1002)?; return .None }
+                if frame.masked == f.client { f.blame(mut w, 1002)?; return .None }
                 match frame.opcode {
                     0x8 => f.end(mut w, 1000)?
-                    0x9 => f.send(mut w, 0xa, frame.payload)?
+                    0x9 => if w.pending() < PONGS { f.send(mut w, 0xa, frame.payload)? }
                     0xa => {}
-                    0x2 => if !frame.fin { f.end(mut w, 1003)? }
+                    0x2 => if f.parts.is_some() { f.blame(mut w, 1002)? } else if !frame.fin { f.blame(mut w, 1003)? }
                     op => {
-                        if (op == 0x0) != f.parts.is_some() { f.end(mut w, 1002)?; return .None }
+                        if (op == 0x0) != f.parts.is_some() { f.blame(mut w, 1002)?; return .None }
                         let whole = std.mem.replace(mut f.parts, .None) ?? std.bytes.Bytes.new()
-                        if whole.len() + frame.payload.len() > MAX_MESSAGE { f.end(mut w, 1009)?; return .None }
+                        if whole.len() + frame.payload.len() > MAX_MESSAGE { f.blame(mut w, 1009)?; return .None }
                         whole.push_bytes(frame.payload)
                         if !frame.fin { f.parts = .Some(whole); continue }
                         if (try whole.to_str()).ok() is .Some(text) { return .Some(text.clone()) }
-                        f.end(mut w, 1007)?
+                        f.blame(mut w, 1007)?
                     }
                 }
             }
@@ -284,6 +306,11 @@ priv fn Frames.send(f: Frames, mut w: Wire, opcode: u8, payload: [u8]) needs { s
         mask = .Some([r[0], r[1], r[2], r[3]])
     }
     http.ws_encode_frame_into(mut w.output, true, opcode, payload, mask)
+}
+
+priv fn Frames.blame(mut f: Frames, mut w: Wire, code: u16) needs { std.sys.Random } fails { std.sys.IoError } {
+    f.fault = code
+    f.end(mut w, code)?
 }
 
 /// Sends a close frame; nothing is read or sent after it.

@@ -24,6 +24,10 @@ pub fn connect<T>(url: str, options: Options, body: (mut acp.Client) -> T) -> T
     fails { std.sys.IoError }
 {
     let (target, socket) = endpoint(url, options)?
+    for h in options.headers {
+        sendable(h.0)?
+        sendable(h.1)?
+    }
     let leaving: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move leaving)
     let arriving: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
@@ -109,7 +113,10 @@ priv fn Reply.read(mut r: Reply, mut w: acp.net.Wire) fails { std.sys.IoError } 
             w.input.clear()
         }
     }
-    if w.ended { r.done = true }
+    if !r.done && w.ended {
+        if !(head.framing is .UntilClose) { fail std.sys.io(.UnexpectedEof, "the server closed the connection in the middle of a response") }
+        r.done = true
+    }
 }
 
 /// The offset after the empty line that ends a head, or 0.
@@ -205,7 +212,11 @@ priv fn run(leaving: std.sync.Channel<Vec<u8>>, arrived: std.sync.Sink<Vec<u8>>,
         .Err(.Closed { item }) => std.sys.Waker.release(move item)
         .Err(.Full { item }) => std.sys.Waker.release(move item)
     }
-    if socket { n.upgrade()? }
+    if socket {
+        n.upgrade()?
+        // Something may have come right behind the handshake.
+        n.read(Vec.new())?
+    }
     // The time by which the rest has to be out, once the client is done.
     let deadline: Option<u64> = .None
     while !n.over {
@@ -231,10 +242,20 @@ priv fn run(leaving: std.sync.Channel<Vec<u8>>, arrived: std.sync.Sink<Vec<u8>>,
             if now >= d || n.is_done() { break }
             left = d - now
         }
+        if n.is_broken() { left = 0 }
         let ready = n.watch.wait(left)?
         n.read(ready)?
     }
     n.farewell()?
+}
+
+/// Whether a connection has failed at something else than reading, which the poller does not tell.
+priv fn Net.is_broken(n: Net) -> bool {
+    for w in n.socket.view_linear() { if w.broken { return true } }
+    for w in n.calls.wire.view_linear() { if w.broken { return true } }
+    for w in n.answers.wire.view_linear() { if w.broken { return true } }
+    for r in n.readers.view_linear() { if r.wire.broken { return true } }
+    false
 }
 
 priv fn Net.is_done(n: Net) -> bool {
@@ -369,7 +390,7 @@ priv fn send(mut l: Lane, mut watch: acp.net.Watch, target: http.Url, options: O
     if l.wire.len_linear() > 0 {
         // The server may have closed it since; that is only seen by reading.
         l.wire[0].fill()
-        if l.wire[0].ended { drop(mut l.wire, mut watch) }
+        if l.wire[0].ended || l.wire[0].broken || l.wire[0].input.len() > 0 { drop(mut l.wire, mut watch) }
     }
     if l.wire.len_linear() == 0 { l.wire.push_linear(watch.dial(target, options.connect_ns, options.roots)?) }
     l.wire[0].output.push_str(head)
@@ -383,10 +404,17 @@ priv fn drop(mut wires: Vec<acp.net.Wire>, mut watch: acp.net.Watch) needs { std
     if move got is .Ok(w) { watch.drop(move w) }
 }
 
+/// Refuses what would end the line of a header early.
+priv fn sendable(value: str) fails { std.sys.IoError } {
+    let bytes: [u8] = value
+    for b in bytes { if (b < 0x20 && b != 0x09) || b == 0x7f { fail std.sys.io(.Invalid, "a header cannot carry this value: ${std.json.encode(value)}") } }
+}
+
 /// Opens the event stream of the connection or of a session.
 priv fn Net.listen(mut n: Net, session: Option<str>)
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
 {
+    if session is .Some(s) { sendable(s)? }
     let more: str = if session is .Some(s) { "acp-session-id: $s\r\n" } else { "" }
     let head = n.head("GET", "accept: text/event-stream\r\ncache-control: no-cache\r\n$more")
     let wire = n.watch.dial(n.target, n.options.connect_ns, n.options.roots)?
@@ -399,29 +427,40 @@ priv fn Net.read(mut n: Net, ready: Vec<u64>)
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
 {
     if n.socket.len_linear() > 0 {
-        // Something may have come right behind the handshake, so this does not wait for `ready`.
         n.socket[0].fill()
         while n.frames.next(mut n.socket[0])? is .Some(text) { n.tell(text) }
-        if n.frames.is_closing() || n.socket[0].ended { n.over = true }
+        n.over = n.frames.is_closing()
+        if n.frames.fault != 0 { fail std.sys.io(.Invalid, "the server broke the WebSocket protocol (${n.frames.fault})") }
+        if !n.over && (n.socket[0].ended || n.socket[0].broken) { fail std.sys.io(.UnexpectedEof, "the server dropped the WebSocket") }
         return
     }
-    if n.answers.busy && ready.contains(n.answers.wire[0].token) {
-        if take(mut n.answers)? { n.finished(false)? }
+    if n.answers.wire.len_linear() > 0 && stirs(n.answers.wire[0], ready) {
+        if !n.answers.busy { idle(mut n.answers.wire, mut n.watch) } else if take(mut n.answers)? { n.finished(false)? }
     }
-    if n.calls.busy && ready.contains(n.calls.wire[0].token) {
-        if take(mut n.calls)? { n.finished(true)? }
+    if n.calls.wire.len_linear() > 0 && stirs(n.calls.wire[0], ready) {
+        if !n.calls.busy { idle(mut n.calls.wire, mut n.watch) } else if take(mut n.calls)? { n.finished(true)? }
     }
     let i: u64 = 0
     while i < n.readers.len_linear() {
-        if ready.contains(n.readers[i].wire.token) {
+        if stirs(n.readers[i].wire, ready) {
             n.readers[i].wire.fill()
+            if n.readers[i].wire.broken { n.readers[i].wire.ended = true }
+            let headless = n.readers[i].reply.head.is_none()
+            // The stream of a session that is being closed may end in any way.
+            if n.readers[i].wire.ended && n.is_leaving(n.readers[i].session) {
+                let _ = try n.readers[i].take()
+                while n.readers[i].next() is .Some(text) { n.deliver(text)? }
+                n.readers[i].session = .Some(ENDED)
+                i += 1
+                continue
+            }
             n.readers[i].take()?
-            if n.readers[i].reply.head.is_some() { n.keep_cookies(n.readers[i].reply) }
+            if headless && n.readers[i].reply.head.is_some() { n.keep_cookies(n.readers[i].reply) }
             if n.readers[i].reply.head is .Some(h) && h.status != 200 && n.readers[i].reply.done { fail n.readers[i].reply.failure() }
             while n.readers[i].next() is .Some(text) { n.deliver(text)? }
             if n.readers[i].reply.done {
-                if n.readers[i].session is .Some(s) { fail std.sys.io(.UnexpectedEof, "the server ended the event stream of session $s") }
-                n.over = true
+                if n.readers[i].session is .Some(s) && s != ENDED { fail std.sys.io(.UnexpectedEof, "the server ended the event stream of session $s") }
+                if n.readers[i].session.is_none() { n.over = true }
             }
         }
         i += 1
@@ -429,8 +468,27 @@ priv fn Net.read(mut n: Net, ready: Vec<u64>)
     n.prune()
 }
 
+/// Whether something has happened to `w`. That it broke while writing is not among what is `ready`.
+priv fn stirs(w: acp.net.Wire, ready: Vec<u64>) -> bool { w.broken || ready.contains(w.token) }
+
+/// What comes over a connection without a request is its end, or nothing that matters.
+priv fn idle(mut wires: Vec<acp.net.Wire>, mut watch: acp.net.Watch) needs { std.sys.Net, std.sys.Poll } {
+    wires[0].fill()
+    if wires[0].ended || wires[0].broken || wires[0].input.len() > 0 { drop(mut wires, mut watch) }
+}
+
+/// Whether the client has asked to close or delete `session`, and has no answer yet.
+priv fn Net.is_leaving(n: Net, session: Option<str>) -> bool {
+    if session.is_none() { return false }
+    if session == .Some(ENDED) { return true }
+    for a in n.asked { if a.session == session && (a.method == "session/close" || a.method == "session/delete") { return true } }
+    false
+}
+
 priv fn take(mut l: Lane) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     l.wire[0].fill()
+    // The server may have answered before it stopped reading, but nothing more will come.
+    if l.wire[0].broken { l.wire[0].ended = true }
     l.reply.read(mut l.wire[0])?
     l.reply.done
 }
@@ -453,6 +511,7 @@ priv fn Net.finished(mut n: Net, call: bool)
     let .Answer { ok, .. } = acp.net.look(text) else { fail std.sys.io(.Invalid, "the answer to `initialize` is no JSON-RPC response") }
     if ok {
         let .Some(id) = reply.header("acp-connection-id") else { fail std.sys.io(.Invalid, "the server gave no Acp-Connection-Id") }
+        sendable(id)?
         n.id = .Some(id)
         n.listen(.None)?
     } else { n.over = true }
@@ -476,7 +535,7 @@ priv fn Net.deliver(mut n: Net, text: str)
     }
 }
 
-/// No session has this ID, since a header cannot carry it.
+/// No session with a stream has this ID, since a header cannot carry it.
 const ENDED: str = "\n"
 
 priv fn Net.prune(mut n: Net) needs { std.sys.Net, std.sys.Poll } {
@@ -541,7 +600,7 @@ priv fn Net.farewell(mut n: Net) needs { std.sys.Clock, std.sys.Net, std.sys.Pol
     let deadline = std.sys.Clock.now() + 2_000_000_000
     if n.socket.len_linear() > 0 {
         n.frames.end(mut n.socket[0], 1000)?
-        while !n.socket[0].ended {
+        while !n.socket[0].ended && !n.socket[0].broken {
             n.watch.update(mut n.socket[0])
             let now = std.sys.Clock.now()
             if now >= deadline { return }
@@ -551,10 +610,19 @@ priv fn Net.farewell(mut n: Net) needs { std.sys.Clock, std.sys.Net, std.sys.Pol
         }
         return
     }
-    if n.id.is_none() || n.answers.busy { return }
+    if n.id.is_none() { return }
     let head = n.head("DELETE", "")
+    // Only this connection is of interest from here on.
+    if !n.calls.busy { std.mem.swap(mut n.calls, mut n.answers) }
+    if n.answers.busy { return }
+    drop(mut n.calls.wire, mut n.watch)
+    let read: Vec<Reader> = Vec.new_linear()
+    std.mem.swap(mut n.readers, mut read)
+    (move read).drain_with { move r => let Reader { wire, .. } = move r; n.watch.drop(move wire) }
     // It does not matter whether this one arrives.
-    let sent = try send(mut n.answers, mut n.watch, n.target, n.options, head, "")
+    let options = n.options.clone()
+    options.connect_ns = std.num.min(options.connect_ns, 2_000_000_000)
+    let sent = try send(mut n.answers, mut n.watch, n.target, options, head, "")
     if sent.is_err() { return }
     while true {
         n.flush()

@@ -1,7 +1,9 @@
-"""Checks what an ACP server over HTTP answers, rule by rule: `http_check.py PORT`.
+"""Checks what an ACP server over HTTP answers, rule by rule: `http_check.py PORT [ORIGIN]`.
 
 The rules are those of the Rust crate `agent-client-protocol-http` 5.9.0, so this also passes against
-its server when that serves this repository's echo agent. Only the standard library is needed.
+its server when that serves this repository's echo agent. With the
+ORIGIN that the server allows it also checks what only this repository's does. Only the standard
+library is needed.
 """
 
 import base64
@@ -83,6 +85,44 @@ def eventually(name, probe, want):
             return
         time.sleep(0.05)
     check(name, got, want)
+
+
+def own_rules(origin, upgrade):
+    headers = post(INIT, origin=origin)[1]
+    check("initialize for a web page", headers.get("access-control-allow-origin"), origin)
+    check("a page of another site", post(INIT, origin="https://b.test")[1].get("access-control-allow-origin"), None)
+    status = request("POST", json.dumps(INIT), content_type="Application/JSON; charset=utf-8")[0]
+    check("content type in capitals", status, 200)
+    check("another content type", request("POST", "{}", content_type="application/json-seq")[0], 415)
+
+    # Who has nothing more to say still gets the answer.
+    s = socket.create_connection(("127.0.0.1", PORT), 5)
+    s.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n" * 2)
+    s.shutdown(socket.SHUT_WR)
+    check("half-closed", s.makefile("rb").read().count(b"\r\n\r\nok"), 2)
+
+    # Who does not read gets no more requests in, and loses nothing.
+    s = socket.create_connection(("127.0.0.1", PORT), 5)
+    s.settimeout(0.5)
+    ask = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+    sent, block = 0, ask * 2000
+    try:
+        while sent < 200_000_000:
+            sent += s.send(block[sent % len(ask) :])
+    except TimeoutError:
+        pass
+    check("a client that does not read is held up", sent < 200_000_000, True)
+    s.settimeout(5)
+    want, got, tail = sent // len(ask), 0, b""
+    while got < want:
+        data = tail + s.recv(1 << 20)
+        got += data.count(b"\r\n\r\nok")
+        tail = data[-5:] if not data.endswith(b"\r\n\r\nok") else b""
+    check("and gets all of it", got, want)
+
+    s = socket.create_connection(("127.0.0.1", PORT), 5)
+    s.sendall(f"{upgrade}\r\n".encode() + b"\x01\x81\0\0\0\0{" + b"\x82\x81\0\0\0\0x")
+    check("binary amid text", s.makefile("rb").read()[-4:], b"\x88\x02\x03\xea")
 
 
 def main():
@@ -210,6 +250,9 @@ def main():
     s = socket.create_connection(("127.0.0.1", PORT), 5)
     s.sendall(f"{upgrade}Origin: https://example.com\r\n\r\n".encode())
     check("origin", s.recv(100).split()[1], b"403")
+
+    if len(sys.argv) > 2:
+        own_rules(sys.argv[2], upgrade)
 
     print(f"{failed} of the HTTP rules are broken" if failed else "every HTTP rule holds")
     sys.exit(failed > 0)

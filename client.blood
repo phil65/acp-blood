@@ -44,7 +44,8 @@ pub struct Client {
     /// Events that arrived while a call waited for its answer, oldest first.
     priv waiting: Vec<ClientEvent>
     priv open: bool
-    /// The version the agent chose in its last answer to `initialize`; v2 until then.
+    /// The version the agent chose in its last answer to `initialize`; v2 until then. A caller that
+    /// asks for one version only, without [[Client.negotiate]], has to look whether it got it.
     pub version: u16
     /// The `initialize` it has not answered yet.
     priv asked: Option<jsonrpc.Id>
@@ -188,7 +189,7 @@ priv fn Client.take(mut c: Client) -> Option<ClientEvent> {
             .Response(r) => {
                 if c.asked == .Some(r.id.clone()) {
                     c.asked = .None
-                    if r.outcome is .Result { raw } && version_of(raw) is .Some(v) { c.version = v.value }
+                    if r.outcome is .Result { raw } && version_of(raw) is .Some(v) && (v.value == 1 || v.value == 2) { c.version = v.value }
                 }
                 return .Some(.Reply(r.clone()))
             }

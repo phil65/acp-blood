@@ -21,7 +21,8 @@ pub enum Negotiated {
 pub fn Client.negotiate(mut c: Client, params: InitializeRequest) -> Negotiated fails { CallError, std.sys.IoError } {
     let result = c.call<InitializeRequest, std.json.Value>("initialize", params)?
     let raw = std.json.encode(result)
-    if c.version != 1 && c.version != 2 { fail CallError.Malformed("the agent chose protocol version ${c.version}, which was not offered") }
+    let chosen = version_of(raw)
+    if !(chosen is .Some(v) && (v.value == 1 || v.value == 2)) { fail CallError.Malformed("the agent chose a protocol version that was not offered: $raw") }
     try {
         if c.version == 1 { .V1(std.json.decode<acp.v1.InitializeResponse>(raw)?) } else { .V2(std.json.decode<InitializeResponse>(raw)?) }
     } catch { std.json.Bad { .. } => fail CallError.Malformed("the agent's initialize result is not one of v1 or v2: $raw") }
