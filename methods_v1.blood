@@ -281,7 +281,7 @@ pub fn read_text_file(mut a: acp.Agent, params: ReadTextFileRequest) -> jsonrpc.
 /// `fs/write_text_file`: the answer arrives as `AgentEvent.Reply` with this ID; read it with `decode_result<WriteTextFileResponse>()`.
 pub fn write_text_file(mut a: acp.Agent, params: WriteTextFileRequest) -> jsonrpc.Id { a.peer.request("fs/write_text_file", params) }
 
-/// `mcp/message`: the answer arrives as `AgentEvent.Reply` with this ID; read it with `decode_result<std.json.Value>()`.
+/// `mcp/message`: the answer arrives as `AgentEvent.Reply` with this ID; read it with `decode_result<acp.wire.McpAnswer>()`.
 pub fn message_mcp(mut a: acp.Agent, params: MessageMcpRequest) -> jsonrpc.Id { a.peer.request("mcp/message", params) }
 
 /// `session/request_permission`: the answer arrives as `AgentEvent.Reply` with this ID; read it with `decode_result<RequestPermissionResponse>()`.

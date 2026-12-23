@@ -1,0 +1,114 @@
+namespace acp.proxy_tests
+
+priv fn took(mut p: acp.Peer) -> str fails { Malformed } {
+    let s = p.output.to_str()?
+    p.output.clear()
+    s
+}
+
+/// Feeds one message, passes on every event but the last and gives that one.
+priv fn feed(mut p: acp.Proxy, message: str) -> Option<acp.ProxyEvent> {
+    p.peer.feed("{\"jsonrpc\":\"2.0\",$message}\n")
+    p.next()
+}
+
+/// Feeds one message and passes on what comes of it; gives what the proxy sent.
+priv fn through(mut p: acp.Proxy, message: str) -> str fails { Malformed } {
+    if feed(mut p, message) is .Some(e) { p.pass(e) }
+    took(mut p.peer)?
+}
+
+/// A proxy in a chain that speaks `version`; its own IDs go on at 2.
+priv fn started(version: u16) -> acp.Proxy fails { Malformed } {
+    let p = acp.Proxy.new([1, 2])
+    let _ = through(mut p, "\"id\":\"i\",\"method\":\"proxy/initialize\",\"params\":{\"protocolVersion\":$version}")?
+    let _ = through(mut p, "\"id\":1,\"result\":{\"protocolVersion\":$version}")?
+    p
+}
+
+test "initialize goes to the successor whole, and its answer comes back whole" {
+    let p = acp.Proxy.new([1, 2])
+    let sent = through(mut p, "\"id\":\"i\",\"method\":\"proxy/initialize\",\"params\":{\"protocolVersion\":2,\"new\":1.50}")?
+    assert sent == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"proxy/successor\",\"params\":{\"method\":\"initialize\",\"params\":{\"protocolVersion\":2,\"new\":1.50}}}\n"
+    assert through(mut p, "\"id\":7,\"method\":\"session/list\"")?.contains("wait for the answer")
+    let back = through(mut p, "\"id\":1,\"result\":{\"protocolVersion\":2,\"z\":[ 1.0 ],\"a\":null}")?
+    assert back == "{\"jsonrpc\":\"2.0\",\"id\":\"i\",\"result\":{\"protocolVersion\":2,\"z\":[ 1.0 ],\"a\":null}}\n"
+    assert p.version == 2
+    assert through(mut p, "\"id\":8,\"method\":\"initialize\",\"params\":{\"protocolVersion\":2}")?.contains("-32600")
+}
+
+test "a proxy lowers the version it cannot speak, and refuses a chain that goes below" {
+    let p = acp.Proxy.new([1])
+    let sent = through(mut p, "\"id\":1,\"method\":\"proxy/initialize\",\"params\":{\"protocolVersion\":2,\"info\":{\"name\":\"n\",\"version\":\"1\"},\"capabilities\":{}}")?
+    assert sent.contains("\"protocolVersion\":1") && sent.contains("\"clientInfo\":{\"name\":\"n\"")
+    assert through(mut p, "\"id\":1,\"result\":{\"protocolVersion\":1}")?.contains("\"result\":{\"protocolVersion\":1}")
+    assert through(mut p, "\"id\":2,\"method\":\"proxy/initialize\",\"params\":{\"protocolVersion\":1}")?.contains("already initialized")
+
+    let q = acp.Proxy.new([2])
+    assert through(mut q, "\"id\":1,\"method\":\"proxy/initialize\",\"params\":{\"protocolVersion\":1}")?.contains("\"supported\":[2]")
+    let _ = through(mut q, "\"id\":2,\"method\":\"proxy/initialize\",\"params\":{\"protocolVersion\":2}")?
+    assert through(mut q, "\"id\":1,\"result\":{\"protocolVersion\":1}")?.contains("\"error\"")
+    assert q.version == 0
+}
+
+test "messages pass unchanged in both directions" {
+    let p = started(2)?
+    assert through(mut p, "\"id\":\"a\",\"method\":\"_x/y\",\"params\":[1.0,{\"é\":2}]")? == "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"proxy/successor\",\"params\":{\"method\":\"_x/y\",\"params\":[1.0,{\"é\":2}]}}\n"
+    assert through(mut p, "\"id\":2,\"error\":{\"code\":-7,\"message\":\"m\",\"data\":[1.0]}")? == "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-7,\"message\":\"m\",\"data\":[1.0]},\"id\":\"a\"}\n"
+    assert through(mut p, "\"id\":\"b\",\"method\":\"proxy/successor\",\"params\":{\"method\":\"_x/z\",\"params\":null,\"_meta\":{\"here\":1}}")? == "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"_x/z\"}\n"
+    assert through(mut p, "\"id\":3,\"result\":null")? == "{\"jsonrpc\":\"2.0\",\"id\":\"b\",\"result\":null}\n"
+    assert through(mut p, "\"method\":\"_n\"")? == "{\"jsonrpc\":\"2.0\",\"method\":\"proxy/successor\",\"params\":{\"method\":\"_n\"}}\n"
+    assert through(mut p, "\"method\":\"proxy/successor\",\"params\":{\"method\":\"_n\",\"params\":{}}")? == "{\"jsonrpc\":\"2.0\",\"method\":\"_n\",\"params\":{}}\n"
+}
+
+test "a broken envelope is refused" {
+    let p = started(1)?
+    for bad in ["{}", "{\"method\":1}", "{\"method\":\"m\",\"params\":3}", "{\"method\":\"m\",\"params\":\"s\"}"] {
+        assert through(mut p, "\"id\":5,\"method\":\"proxy/successor\",\"params\":$bad")?.contains("-32602")
+        assert through(mut p, "\"method\":\"proxy/successor\",\"params\":$bad")? == ""
+    }
+    assert through(mut p, "\"id\":5,\"method\":\"proxy/successor\",\"params\":{\"method\":\"proxy/successor\",\"params\":{\"method\":\"m\"}}")?.contains("-32600")
+}
+
+test "a cancellation follows its request with the ID that has there" {
+    let p = started(2)?
+    let _ = through(mut p, "\"id\":\"a\",\"method\":\"session/list\"")?
+    let _ = through(mut p, "\"id\":\"b\",\"method\":\"proxy/successor\",\"params\":{\"method\":\"_ask\"}")?
+    assert through(mut p, "\"method\":\"$$/cancel_request\",\"params\":{\"requestId\":\"a\"}")? == "{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancel_request\",\"params\":{\"requestId\":2}}\n"
+    assert through(mut p, "\"method\":\"proxy/successor\",\"params\":{\"method\":\"$$/cancel_request\",\"params\":{\"requestId\":\"b\"}}")?.contains("\"requestId\":3")
+    // One the proxy answers itself.
+    assert feed(mut p, "\"id\":\"c\",\"method\":\"_mine\"") is .Some(.Request(_))
+    assert feed(mut p, "\"method\":\"$$/cancel_request\",\"params\":{\"requestId\":\"c\"}") is .Some(.Cancel { id }) && id == jsonrpc.Id.Str("c")
+}
+
+test "a proxy has requests of its own, to both sides" {
+    let p = started(2)?
+    let a = p.request(.Agent, "_a", .Some("true"))
+    let c = p.request(.Client, "_c", .None)
+    p.notify(.Agent, "_n", .Some("[1]"))
+    let lines = took(mut p.peer)?.lines()
+    assert lines[0] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"proxy/successor\",\"params\":{\"method\":\"_a\",\"params\":true}}"
+    assert lines[1] == "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"_c\"}"
+    assert lines[2].contains("\"method\":\"_n\",\"params\":[1]")
+    assert feed(mut p, "\"id\":3,\"result\":1") is .Some(.Reply(r)) && r.id == c
+    assert feed(mut p, "\"id\":2,\"result\":1") is .Some(.Reply(r)) && r.id == a
+}
+
+test "a proxy serves MCP over ACP" (v: u64) {
+    let p = started(if v % 2 == 0 { 1 } else { 2 })?
+    let e = feed(mut p, "\"id\":\"a\",\"method\":\"proxy/successor\",\"params\":{\"method\":\"mcp/message\",\"params\":{\"serverId\":\"s\",\"requestId\":\"r\",\"method\":\"tools/list\"}}")
+    let .Some(.Request(m)) = e else { assert false; return }
+    assert m.from is .Agent && m.method == "mcp/message"
+    if p.version == 1 { assert (try acp.v1.ClientCall.decode(m.method, m.params)).ok() is .Some(.McpMessage(x)) && x.server_id.value == "s" && x.method == "tools/list" }
+    else { assert (try acp.ClientCall.decode(m.method, m.params)).ok() is .Some(.McpMessage(x)) && x.server_id.value == "s" && x.method == "tools/list" }
+    p.reply(m.id ?? .Null, acp.wire.McpAnswer.Result(.Null))
+    assert took(mut p.peer)? == "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{\"result\":null}}\n"
+}
+
+test "an MCP answer is a result or an error" {
+    let both: acp.wire.McpAnswer = std.json.decode("{\"error\":{\"code\":1},\"result\":2.50,\"_meta\":{}}")?
+    assert both is .Result(_) && std.json.encode(both) == "{\"result\":2.50}"
+    let e: acp.wire.McpAnswer = std.json.decode("{\"error\":{\"code\":1,\"more\":[]}}")?
+    assert std.json.encode(e) == "{\"error\":{\"code\":1,\"more\":[]}}"
+    for bad in ["{}", "{\"error\":null}", "3"] { assert (try std.json.decode<acp.wire.McpAnswer>(bad)).is_err() }
+}

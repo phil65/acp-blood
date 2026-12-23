@@ -41,7 +41,7 @@ PASSED_THROUGH = {
     "ExtNotification": VALUE,
     "ProxySuccessorResponse": VALUE,
     "ErrorData": VALUE,  # its shape depends on the error code, which a decoder here cannot see
-    "MessageMcpResponse": VALUE,  # MCP's own result-or-error payload, passed through
+    "MessageMcpResponse": "acp.wire.McpAnswer",  # one of two shapes without a discriminator
 }
 
 SCHEMA: dict = {}
@@ -219,7 +219,9 @@ class Field:
             case "list" if self.null_ok:
                 return f"p.decode<Option<{self.type}>>()? ?? Vec.new()"
             case "default" if self.lenient:
-                return f"acp.wire.opt<{self.type}>(p.read_raw()?) ?? {self.type} {{}}"
+                return f"acp.wire.opt<{self.type}>(p.read_raw()?) ?? {self.empty}"
+            case "default" if self.null_ok:
+                return f"p.decode<Option<{self.type}>>()? ?? {self.empty}"
             case "plain" if self.items:
                 return f".Some(acp.wire.list<{item}>(p.read_raw()?))"
             case "plain" if self.lenient and item:

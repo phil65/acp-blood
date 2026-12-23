@@ -263,7 +263,7 @@ pub fn ClientNote.decode(method: str, params: Option<str>) -> ClientNote fails {
 /// `elicitation/create`: the answer arrives as `AgentEvent.Reply` with this ID; read it with `decode_result<CreateElicitationResponse>()`.
 pub fn Agent.create_elicitation(mut a: Agent, params: CreateElicitationRequest) -> jsonrpc.Id { a.peer.request("elicitation/create", params) }
 
-/// `mcp/message`: the answer arrives as `AgentEvent.Reply` with this ID; read it with `decode_result<std.json.Value>()`.
+/// `mcp/message`: the answer arrives as `AgentEvent.Reply` with this ID; read it with `decode_result<acp.wire.McpAnswer>()`.
 pub fn Agent.message_mcp(mut a: Agent, params: MessageMcpRequest) -> jsonrpc.Id { a.peer.request("mcp/message", params) }
 
 /// `session/request_permission`: the answer arrives as `AgentEvent.Reply` with this ID; read it with `decode_result<RequestPermissionResponse>()`.

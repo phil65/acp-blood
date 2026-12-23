@@ -47,7 +47,10 @@ pub fn Agent.reply<T: std.Json>(mut a: Agent, id: jsonrpc.Id, result: T) {
     a.peer.respond(id, result)
 }
 
-pub fn Agent.reject(mut a: Agent, id: jsonrpc.Id, e: jsonrpc.RpcError) { a.peer.reject(id, e) }
+pub fn Agent.reject(mut a: Agent, id: jsonrpc.Id, e: jsonrpc.RpcError) {
+    if a.asked is .Some(i) && i.0 == id { a.asked = .None }
+    a.peer.reject(id, e)
+}
 
 /// Sends one `session/update`.
 pub fn Agent.update(mut a: Agent, session: SessionId, move update: SessionUpdate) {
@@ -76,7 +79,7 @@ pub fn Agent.next(mut a: Agent) -> Option<AgentEvent> {
                 let event: Result<AgentEvent, jsonrpc.RpcError> = try a.admit(r)
                 match move event {
                     .Ok(e) => return .Some(move e)
-                    .Err(e) => a.reject(r.id, e)
+                    .Err(e) => a.peer.reject(r.id, e)
                 }
             }
             .Notification(n) => {
@@ -92,6 +95,8 @@ pub fn Agent.next(mut a: Agent) -> Option<AgentEvent> {
 }
 
 priv fn Agent.admit(mut a: Agent, r: jsonrpc.Request) -> AgentEvent fails { jsonrpc.RpcError } {
+    // What comes meanwhile would have no known version.
+    if a.asked.is_some() { fail jsonrpc.RpcError.invalid_request_msg("wait for the answer to initialize") }
     if r.method == "initialize" {
         // v1 has one `initialize` per connection; v2 allows more, until another request.
         if a.settled || (a.ready && a.version == 1) { fail jsonrpc.RpcError.invalid_request_msg("already initialized") }
@@ -134,9 +139,9 @@ pub fn serve<S>(mut state: S, versions: [u16], on: (mut S, move AgentEvent, mut 
         while open {
             while a.next() is .Some(e) {
                 on(mut state, e.clone(), mut a)
-                a.flush()?
+                flush(mut a.peer)?
             }
-            a.flush()?
+            flush(mut a.peer)?
             let now = std.sys.Clock.now()
             if a.take_wake() is .Some(ns) { due = .Some(std.num.min(now + ns, due ?? std.u64.MAX)) }
             if due is .Some(t) && t <= now {
@@ -153,10 +158,10 @@ pub fn serve<S>(mut state: S, versions: [u16], on: (mut S, move AgentEvent, mut 
     }
 }
 
-priv fn Agent.flush(mut a: Agent) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if a.peer.output.len() == 0 { return }
-    std.sys.Stdio.write_out(a.peer.output)?
-    a.peer.output.clear()
+priv fn flush(mut p: Peer) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if p.output.len() == 0 { return }
+    std.sys.Stdio.write_out(p.output)?
+    p.output.clear()
 }
 
 priv fn read_stdin(out: std.sync.Channel<Vec<u8>>) needs { std.sys.Stdio } fails { std.sys.IoError } {

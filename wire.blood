@@ -129,3 +129,36 @@ pub fn params<T: std.Json>(raw: str) -> T fails { jsonrpc.RpcError } {
         }
     }
 }
+
+/// What an MCP server answered to the request inside an `mcp/message`. Both are MCP's own JSON; an
+/// error here is still a successful answer to the `mcp/message` itself.
+@derive(std.Eq)
+pub enum McpAnswer {
+    Result(std.json.Value)
+    Error(std.json.Value)
+}
+
+impl std.Json for McpAnswer {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        match x {
+            .Result(v) => field(mut out, mut at, mut first, "result", v)
+            .Error(v) => field(mut out, mut at, mut first, "error", v)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> McpAnswer fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> McpAnswer fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let c = std.json.Cursor.new(bytes[start..end])
+        at = end
+        // A `null` result is a result.
+        if c.get_field("result")? is .Some(v) { return .Result(v.decode<std.json.Value>()?) }
+        if c.get_field("error")? is .Some(v) && v.kind()? is .Object { return .Error(v.decode<std.json.Value>()?) }
+        fail missing("result")
+    }
+    fn absent() -> McpAnswer fails { std.json.Bad } { fail missing("result") }
+}

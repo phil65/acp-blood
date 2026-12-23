@@ -1,0 +1,229 @@
+/// A proxy of a proxy chain: it sits between a client and an agent, and may change, answer or add
+/// messages in both directions. A conductor starts it, and carries what it sends in either direction:
+/// messages for the agent's side travel inside `proxy/successor`.
+namespace acp
+
+/// One of the two neighbours of a proxy. Each may be another proxy.
+@derive(std.Eq, std.Show)
+pub enum Side { Client, Agent }
+
+/// A request, or without `id` a notification, on its way through a proxy. `params` is the JSON text
+/// as it arrived, so that nothing gets lost. For typed ones use the `decode` of [[AgentCall]] and
+/// [[AgentNote]] on what comes from the client's side, and of [[ClientCall]] and [[ClientNote]] on
+/// the rest, or their `acp.v1` twins when `Proxy.version` is 1.
+@derive(std.Eq)
+pub struct Passing {
+    pub id: Option<jsonrpc.Id>
+    pub from: Side
+    pub method: str
+    pub params: Option<str>
+}
+
+/// What a proxy's handler is called with. Give everything it does not care about to [[Proxy.pass]].
+@derive(std.Eq)
+pub enum ProxyEvent {
+    /// Pass it on, or answer it with [[Proxy.reply]] or [[Proxy.reject]].
+    Request(Passing)
+    Note(Passing)
+    /// The answer to a request that was passed on, for whoever made it.
+    Answer { to: Passing, outcome: jsonrpc.Outcome }
+    /// The answer to one of the proxy's own requests.
+    Reply(jsonrpc.Response)
+    /// The sender of a request that was not passed on has lost interest in it. Unless it has been
+    /// answered already, it still needs an answer, such as the error [[ErrorCode.REQUEST_CANCELLED]].
+    Cancel { id: jsonrpc.Id }
+}
+
+pub struct Proxy {
+    pub peer: Peer
+    /// The protocol versions the handler knows.
+    priv versions: Vec<u16>
+    /// The version of the chain, 0 before `initialize` has succeeded.
+    pub version: u16
+    /// Requests that were passed on and have no answer yet, by the ID they got.
+    priv passed: Vec<(jsonrpc.Id, Passing)>
+    /// The `initialize` that has no answer yet.
+    priv asked: Option<jsonrpc.Id>
+    /// An `initialize` has succeeded.
+    priv ready: bool
+    /// Another request has followed it, so it cannot be repeated.
+    priv settled: bool
+}
+
+/// A proxy that knows `versions`, such as `[1, 2]`.
+pub fn Proxy.new(versions: [u16]) -> Proxy {
+    Proxy { peer: Peer.new(), versions: versions.to_vec(), version: 0, passed: Vec.new(), asked: .None, ready: false, settled: false }
+}
+
+/// Does with `event` what a proxy that changes nothing does.
+pub fn Proxy.pass(mut p: Proxy, event: ProxyEvent) {
+    match event {
+        .Request(m) => {
+            let id = p.request(across(m.from), m.method, m.params)
+            p.passed.push((id, m.clone()))
+        }
+        .Note(m) => p.notify(across(m.from), m.method, m.params)
+        .Answer { to, outcome } => if to.id is .Some(id) { p.answer(id, outcome) }
+        .Reply(_) => {}
+        .Cancel { .. } => {}
+    }
+}
+
+/// Answers a request instead of passing it on. The result of `initialize` can only be answered with
+/// the version of the agent's own answer, so pass that request on and change the answer.
+pub fn Proxy.reply<T: std.Json>(mut p: Proxy, id: jsonrpc.Id, result: T) { p.answer(id, .Result { raw: std.json.encode(result) }) }
+
+pub fn Proxy.reject(mut p: Proxy, id: jsonrpc.Id, e: jsonrpc.RpcError) { p.answer(id, .Error { error: e.clone() }) }
+
+priv fn Proxy.answer(mut p: Proxy, id: jsonrpc.Id, outcome: jsonrpc.Outcome) {
+    if p.asked == .Some(id.clone()) {
+        p.asked = .None
+        if outcome is .Result { raw } && version_of(raw) is .Some(v) {
+            p.version = v.value
+            p.ready = true
+        }
+    }
+    p.peer.answer(id, outcome)
+}
+
+priv fn across(from: Side) -> Side { if from is .Client { .Agent } else { .Client } }
+
+/// The proxy's own request to one side; its answer arrives as [[ProxyEvent.Reply]] with this ID.
+/// `params` is JSON text, such as `std.json.encode` gives.
+pub fn Proxy.request(mut p: Proxy, to: Side, method: str, params: Option<str>) -> jsonrpc.Id {
+    if to is .Client { p.peer.request_raw(method, params) } else { p.peer.request_raw("proxy/successor", .Some(wrap(method, params))) }
+}
+
+/// The proxy's own notification to one side.
+pub fn Proxy.notify(mut p: Proxy, to: Side, method: str, params: Option<str>) {
+    if to is .Client { p.peer.notify_raw(method, params) } else { p.peer.notify_raw("proxy/successor", .Some(wrap(method, params))) }
+}
+
+/// Withdraws one of the proxy's own requests, to either side. The answer still comes.
+pub fn Proxy.cancel(mut p: Proxy, id: jsonrpc.Id) {
+    p.peer.notify("$$/cancel_request", CancelRequestNotification { request_id: id.clone() })
+}
+
+priv fn wrap(method: str, params: Option<str>) -> str {
+    let name = std.json.encode(method)
+    if params is .Some(raw) { "{\"method\":$name,\"params\":$raw}" } else { "{\"method\":$name}" }
+}
+
+/// What is in the parameters of `proxy/successor`. The `_meta` beside it is for this connection only.
+priv fn unwrap(id: Option<jsonrpc.Id>, raw: str) -> Passing fails { jsonrpc.RpcError } {
+    let .Some(method) = acp.wire.at<str>(raw, "method") else { fail jsonrpc.RpcError.invalid_params("invalid params: `method` should be a string") }
+    let got: Option<(std.json.Kind, str)> = try {
+        if std.json.Cursor.new(raw).get_field("params")? is .Some(c) { .Some((c.kind()?, std.text.from_utf8_lossy(c.raw()?))) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+    let params: Option<str> = match got {
+        .None => .None
+        .Some((.Null, _)) => .None
+        .Some((.Object, text)) => .Some(text.clone())
+        .Some((.Array, text)) => .Some(text.clone())
+        _ => fail jsonrpc.RpcError.invalid_params("invalid params: `params` should be an object or an array")
+    }
+    // Sent on in plain form, these would mean something else to the conductor.
+    if method.starts_with("proxy/") { fail jsonrpc.RpcError.invalid_request_msg("an agent does not send $method") }
+    Passing { id: id.clone(), from: .Agent, method, params }
+}
+
+/// The next event in what has been fed to `p.peer`. This answers what breaks the rules of the
+/// protocol, and sends cancellations after the requests they are about.
+pub fn Proxy.next(mut p: Proxy) -> Option<ProxyEvent> {
+    while p.peer.next() is .Some(m) {
+        match m {
+            .Request(r) => {
+                let got: Result<Passing, jsonrpc.RpcError> = try p.admit(r)
+                match move got {
+                    .Ok(x) => return .Some(.Request(move x))
+                    .Err(e) => p.peer.reject(r.id, e)
+                }
+            }
+            .Notification(n) => {
+                let got: Result<Passing, jsonrpc.RpcError> = try unwrap_note(n)
+                // A notification has no answer, so a broken or early one is dropped.
+                let .Ok(x) = move got else { continue }
+                if x.method == "$$/cancel_request" {
+                    if p.cancelled(x.params ?? "{}") is .Some(id) { return .Some(.Cancel { id }) }
+                } else if p.ready { return .Some(.Note(x)) }
+            }
+            .Response(r) => {
+                for i in 0..p.passed.len() {
+                    if p.passed[i].0 != r.id { continue }
+                    let to = p.passed[i].1.clone()
+                    let _ = try p.passed.remove(i)
+                    return .Some(.Answer { outcome: p.checked(to, r.outcome), to })
+                }
+                return .Some(.Reply(r.clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn unwrap_note(n: jsonrpc.Notification) -> Passing fails { jsonrpc.RpcError } {
+    if n.method == "proxy/successor" { unwrap(.None, n.params ?? "{}")? } else { Passing { id: .None, from: .Client, method: n.method.clone(), params: n.params.clone() } }
+}
+
+priv fn Proxy.admit(mut p: Proxy, r: jsonrpc.Request) -> Passing fails { jsonrpc.RpcError } {
+    if p.asked.is_some() && r.method != "proxy/successor" { fail jsonrpc.RpcError.invalid_request_msg("wait for the answer to proxy/initialize") }
+    if r.method == "initialize" { fail jsonrpc.RpcError.invalid_request_msg("this is a proxy: it takes proxy/initialize") }
+    if r.method == "proxy/initialize" {
+        if p.settled || (p.ready && p.version == 1) { fail jsonrpc.RpcError.invalid_request_msg("already initialized") }
+        let raw: str = r.params ?? "{}"
+        let .Some(asked) = version_of(raw) else { fail jsonrpc.RpcError.invalid_params("invalid params: `protocolVersion` should be an integer up to 65535") }
+        let version = choose(p.versions, asked)?
+        p.asked = .Some(r.id.clone())
+        // The version both sides know is passed on whole, with the fields only they may know.
+        let params: str = if version == asked.value { raw.clone() } else if version == 1 { std.json.encode(newer_as_v1(raw)) } else { std.json.encode(newer_as_v2(raw)) }
+        return Passing { id: .Some(r.id.clone()), from: .Client, method: "initialize", params: .Some(params) }
+    }
+    if !p.ready { fail jsonrpc.RpcError.invalid_request_msg("initialize first") }
+    if r.method == "proxy/successor" { return unwrap(.Some(r.id.clone()), r.params ?? "{}")? }
+    p.settled = true
+    Passing { id: .Some(r.id.clone()), from: .Client, method: r.method.clone(), params: r.params.clone() }
+}
+
+/// The answer to a request that was passed on. That to `initialize` must have a version this proxy knows.
+priv fn Proxy.checked(p: Proxy, to: Passing, outcome: jsonrpc.Outcome) -> jsonrpc.Outcome {
+    if to.from is .Client && to.method == "initialize" && outcome is .Result { raw } {
+        let got = version_of(raw)
+        for v in p.versions { if got is .Some(g) && g.value == v { return outcome.clone() } }
+        let what: str = if got is .Some(g) { "protocol version ${g.value}, which this proxy does not know" } else { "no protocol version" }
+        return .Error { error: jsonrpc.RpcError.internal_error("the agent chose $what") }
+    }
+    outcome.clone()
+}
+
+/// A cancellation names a request on this connection, wrapped or not. When that was passed on, the
+/// request it became is cancelled here; otherwise this gives its ID.
+priv fn Proxy.cancelled(mut p: Proxy, raw: str) -> Option<jsonrpc.Id> {
+    let .Some(id) = acp.wire.at<jsonrpc.Id>(raw, "requestId") else { return .None }
+    for i in 0..p.passed.len() {
+        if p.passed[i].1.id != .Some(id.clone()) { continue }
+        let there = p.passed[i].0.clone()
+        p.cancel(there)
+        return .None
+    }
+    .Some(id)
+}
+
+/// Runs a proxy that knows `versions` on stdin and stdout until its conductor closes stdin, like [[serve]].
+pub fn serve_proxy<S>(mut state: S, versions: [u16], on: (mut S, move ProxyEvent, mut Proxy) -> ()) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move input)
+    scope {
+        let reader = fork { read_stdin(input)? }
+        defer joined(move reader)?
+        let p = Proxy.new(versions)
+        let open = true
+        while open {
+            while p.next() is .Some(e) {
+                on(mut state, e.clone(), mut p)
+                flush(mut p.peer)?
+            }
+            flush(mut p.peer)?
+            if (try input.recv()) is .Ok(bytes) { p.peer.feed(bytes) } else { open = false }
+        }
+    }
+}
