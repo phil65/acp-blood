@@ -1,0 +1,649 @@
+/// Serves an agent over Streamable HTTP (POST, GET with SSE, DELETE) and WebSocket, on one thread.
+/// It behaves like the Rust crate `agent-client-protocol-http` 5.9.0, but speaks only HTTP/1.1.
+namespace acp.server
+
+pub struct Options {
+    /// The endpoint.
+    pub path: str = "/acp"
+    /// Web pages with one of these origins may connect, or any with `*`. Requests without an
+    /// `Origin` header are always let in, so this is no authentication.
+    pub origins: Vec<str> = Vec.new()
+    /// Answer `GET /health` with `ok`.
+    pub health: bool = true
+    /// The longest accepted body of a POST, in bytes.
+    pub max_body: u64 = 16_777_216
+    /// How often a quiet event stream gets a comment, so that nothing between closes it.
+    pub beat_ns: u64 = 15_000_000_000
+    /// How long an unused HTTP connection stays open.
+    pub idle_ns: u64 = 300_000_000_000
+}
+
+/// How much may wait for a client that does not read, in bytes; then its connection ends.
+const MAX_WAITING: u64 = 268_435_456
+/// How much is handed to a socket ahead of what it takes.
+const AHEAD: u64 = 1_048_576
+/// How many streams a client may open for sessions the agent has not named yet.
+const MAX_EARLY: u64 = 16
+
+/// One ACP connection.
+priv struct Live<S> {
+    n: u64
+    id: str
+    agent: acp.Agent
+    state: S
+    /// When the agent should wake, on the clock.
+    due: Option<u64>
+    /// The connection's own stream comes first; a WebSocket has only that one.
+    streams: Vec<Stream>
+    /// Where the answers to the client's requests go, oldest first.
+    routes: Vec<Route>
+    /// The `initialize` that has no answer yet.
+    first: Option<jsonrpc.Id>
+    /// Its answer, and whether it is a result.
+    answer: Option<(str, bool)>
+    gone: bool
+}
+
+priv struct Stream {
+    session: Option<str>
+    /// The token of the connection that reads it, or 0.
+    reader: u64 = 0
+    lines: Vec<str> = Vec.new()
+    size: u64 = 0
+    /// The agent has named the session.
+    known: bool = false
+    /// The session has ended while the client was reading. A new reader gets a new stream, but if the
+    /// agent names the session again without one, this goes on: the client may think it never stopped.
+    over: bool = false
+}
+
+priv struct Route { id: jsonrpc.Id, session: Option<str>, method: str }
+
+/// What a socket is used for.
+priv enum Use {
+    Requests
+    /// The `initialize` of connection `n` is with the agent.
+    Waiting { n: u64, keep: bool }
+    Events { n: u64 }
+    Socket { n: u64, frames: acp.net.Frames }
+    /// Only what is queued still goes out. `linger` waits for the client to close, so that it can read the answer.
+    Last { linger: bool }
+}
+
+priv struct Chunked { decoder: http.ChunkedDecoder, body: std.bytes.Bytes }
+
+priv struct Link {
+    wire: acp.net.Wire
+    use: Use
+    scan: u64
+    /// The body of the request being read, when it comes in chunks.
+    chunked: Option<Chunked>
+    /// `100 Continue` is out for it.
+    continued: bool
+    /// Whole requests may be left in the input, so it is read again without waiting for more.
+    again: bool = false
+    /// When something last happened, on the clock.
+    at: u64
+}
+
+/// A whole request; `len` is how much of the input it takes up.
+priv struct Request { head: http.RequestHead, body: std.bytes.Bytes, len: u64 }
+
+/// Serves agents for the protocol `versions` on `listener`, for example `http.listen_on(0x7f00_0001, 8080)?`, until
+/// the task is cancelled; closing it stays with the caller. Every ACP connection gets its own state from `fresh`; `on` is what
+/// [[acp.serve]] takes. Everything runs on the calling thread, so a handler that blocks holds up all connections.
+pub fn serve<S>(
+    listener: std.os.Fd, options: Options, versions: [u16], fresh: () -> S, on: (mut S, move acp.AgentEvent, mut acp.Agent) -> (),
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let watch = acp.net.Watch.open()?
+    defer acp.net.Watch.close(move watch)
+    watch.listen(listener)?
+    let links: Vec<Link> = Vec.new_linear()
+    defer end_all(mut watch, move links)
+    // Those that are done for this round; the two take turns.
+    let kept: Vec<Link> = Vec.new_linear()
+    defer end_all(mut watch, move kept)
+    let lives: Vec<Live<S>> = Vec.new()
+    let count: u64 = 0
+    let timeout: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let ready = watch.wait(timeout)?
+        let now = std.sys.Clock.now()
+        for t in ready { if t == 0 { accept(listener, mut watch, mut links, now) } }
+
+        // What came in.
+        while true {
+            let got = try links.pop_linear()
+            match move got {
+                .Err(_) => break
+                .Ok(l) => {
+                    if l.again || ready.contains(l.wire.token) {
+                        l.again = false
+                        l.at = now
+                        l.wire.fill()
+                        let read = try l.read(options, versions, mut lives, mut count, fresh)
+                        if read.is_err() { l.use = .Last { linger: false } }
+                    }
+                    kept.push_linear(move l)
+                }
+            }
+        }
+        std.mem.swap(mut links, mut kept)
+
+        // What the agents make of it.
+        timeout = 500_000_000
+        let served: Vec<Live<S>> = Vec.new()
+        while (try lives.pop()).ok() is .Some(top) {
+            let v = move top
+            if v.due is .Some(t) && t <= now {
+                v.due = .None
+                on(mut v.state, .Wake, mut v.agent)
+            }
+            while v.agent.next() is .Some(e) { on(mut v.state, e.clone(), mut v.agent) }
+            if v.agent.take_wake() is .Some(ns) { v.due = .Some(std.num.min(now + ns, v.due ?? std.u64.MAX)) }
+            if v.due is .Some(t) { timeout = std.num.min(timeout, t - std.num.min(t, now)) }
+            v.route()
+            served.push(move v)
+        }
+        lives = move served
+
+        // What goes out.
+        while true {
+            let got = try links.pop_linear()
+            match move got {
+                .Err(_) => break
+                .Ok(l) => {
+                    if (try l.write(options, mut lives, now)).ok() ?? false {
+                        watch.update(mut l.wire)
+                        if l.again { timeout = 0 }
+                        kept.push_linear(move l)
+                    } else {
+                        l.leave(mut lives)
+                        let Link { wire, .. } = move l
+                        watch.drop(move wire)
+                    }
+                }
+            }
+        }
+        std.mem.swap(mut links, mut kept)
+        lives.retain { v => !v.gone }
+    }
+}
+
+priv fn accept(listener: std.os.Fd, mut watch: acp.net.Watch, mut links: Vec<Link>, now: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    for _ in 0..64 {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        match move got {
+            .Ok(fd) => {
+                let adopted = try watch.adopt(move fd)
+                if move adopted is .Ok(wire) { links.push_linear(Link { wire, use: .Requests, scan: 0, chunked: .None, continued: false, at: now }) }
+            }
+            .Err(e) => {
+                // Out of file descriptors, for example: the listener stays ready, so do not spin.
+                if !(e.kind is .WouldBlock) { std.time.sleep(std.time.millis(20)) }
+                return
+            }
+        }
+    }
+}
+
+priv fn end_all(mut watch: acp.net.Watch, move links: Vec<Link>) needs { std.sys.Net, std.sys.Poll } {
+    (move links).drain_with { move l =>
+        let Link { wire, .. } = move l
+        watch.drop(move wire)
+    }
+}
+
+priv fn numbered<S>(lives: Vec<Live<S>>, n: u64) -> Option<u64> {
+    for i in 0..lives.len() { if lives[i].n == n { return .Some(i) } }
+    .None
+}
+
+/// [[numbered]] unless the connection has ended.
+priv fn find<S>(lives: Vec<Live<S>>, n: u64) -> Option<u64> {
+    let i = numbered(lives, n)
+    if i is .Some(at) && lives[at].gone { .None } else { i }
+}
+
+priv fn open<S>(mut lives: Vec<Live<S>>, mut count: u64, versions: [u16], fresh: () -> S) -> u64 needs { std.sys.Random } fails { std.sys.IoError } {
+    count += 1
+    lives.push(Live {
+        n: count, id: acp.net.uuid()?, agent: acp.Agent.new(versions), state: fresh(), due: .None,
+        streams: [Stream { session: .None, known: true }], routes: Vec.new(), first: .None, answer: .None, gone: false,
+    })
+    lives.len() - 1
+}
+
+/// Takes what the client has sent.
+priv fn Link.read<S>(mut l: Link, options: Options, versions: [u16], mut lives: Vec<Live<S>>, mut count: u64, fresh: () -> S)
+    needs { std.sys.Random } fails { std.sys.IoError }
+{
+    // Moved out and put back, so that half a WebSocket message is not copied each time.
+    match std.mem.replace(mut l.use, .Requests) {
+        .Requests => while l.use is .Requests {
+            let .Some(r) = l.request(options) else { return }
+            l.answer(r, options, versions, mut lives, mut count, fresh)?
+        }
+        .Socket { n, frames } => {
+            let f = frames
+            while f.next(mut l.wire)? is .Some(text) {
+                if find(lives, n) is .Some(i) { lives[i].agent.peer.feed_message(text) }
+            }
+            l.use = if f.is_closing() { .Last { linger: false } } else { .Socket { n, frames: f } }
+        }
+        // Nothing to say while an answer is due; more requests wait in the buffer.
+        .Waiting { n, keep } => l.use = .Waiting { n, keep }
+        other => {
+            l.use = other
+            l.wire.input.clear()
+        }
+    }
+}
+
+/// The next whole request. A broken one is answered here.
+priv fn Link.request(mut l: Link, options: Options) -> Option<Request> {
+    let limits = http.ConnLimits { max_head: 65_536, max_headers: 128, max_body: options.max_body }
+    match http.next_head(l.wire.input.view_of(), mut l.scan, limits) {
+        .More => return .None
+        .Refused { status, .. } => { l.refuse(status, http.reason(status)); return .None }
+        .Whole { head, end } => {
+            if head.content_length > options.max_body { l.refuse(413, "POST body too large"); return .None }
+            let have = l.wire.input.len() - end
+            let body = std.bytes.Bytes.new()
+            let len = end
+            if head.chunked {
+                let c = std.mem.replace(mut l.chunked, .None) ?? Chunked { decoder: http.ChunkedDecoder.new(), body: std.bytes.Bytes.new() }
+                let fed: u64 = try {
+                    c.decoder.feed_bounded(l.wire.input.view_of()[end..end + have], mut c.body, options.max_body)?
+                } catch {
+                    http.BadReply { .. } => return l.broken(400, "broken chunked body"),
+                    http.BodyTooLarge { .. } => return l.broken(413, "POST body too large"),
+                }
+                // The head stays, so that it is parsed again with the rest of the body.
+                let rest = l.wire.input.view_of()[end + fed..l.wire.input.len()].to_vec()
+                l.wire.input.truncate(end)
+                l.wire.input.push_bytes(rest)
+                if !c.decoder.is_done() {
+                    l.chunked = .Some(c)
+                    l.invite(head)
+                    return .None
+                }
+                body = c.body
+            } else {
+                if have < head.content_length { l.invite(head); return .None }
+                body.push_bytes(l.wire.input.view_of()[end..end + head.content_length])
+                len += head.content_length
+            }
+            l.scan = 0
+            l.continued = false
+            return .Some(Request { head, body, len })
+        }
+    }
+}
+
+priv fn Link.broken(mut l: Link, status: u16, why: str) -> Option<Request> { l.refuse(status, why); .None }
+
+/// Some clients wait for this before they send a large body.
+priv fn Link.invite(mut l: Link, head: http.RequestHead) {
+    if head.expect_continue && !l.continued {
+        l.wire.output.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        l.continued = true
+    }
+}
+
+priv fn Link.header(l: Link, head: http.RequestHead, name: str) -> Option<str> {
+    let at = http.header(l.wire.input.view_of(), head, name) ?? return .None
+    (try std.text.from_utf8_slice(l.wire.input.view_span(at))).ok()
+}
+
+/// Queues a response. `headers` are whole lines.
+priv fn Link.respond(mut l: Link, status: u16, headers: str, body: str, keep: bool) {
+    l.wire.output.push_str("HTTP/1.1 $status ${http.reason(status)}\r\n${headers}content-length: ${body.len()}\r\n")
+    if !keep { l.wire.output.push_str("connection: close\r\n") }
+    l.wire.output.push_str("\r\n")
+    l.wire.output.push_str(body)
+    l.use = if keep { .Requests } else { .Last { linger: true } }
+}
+
+/// Answers what cannot be read any further.
+priv fn Link.refuse(mut l: Link, status: u16, why: str) { l.respond(status, TEXT, why, false) }
+
+const TEXT: str = "content-type: text/plain; charset=utf-8\r\n"
+const JSON: str = "content-type: application/json\r\n"
+
+/// What lets a web page of an allowed origin read the response.
+priv fn cors(options: Options, origin: Option<str>) -> str {
+    if options.origins.len() == 0 { return "" }
+    let any = options.origins.contains("*")
+    let expose = "access-control-expose-headers: acp-connection-id,acp-session-id\r\n"
+    if any { return "access-control-allow-origin: *\r\n$expose" }
+    if origin is .Some(o) && options.origins.contains(o) { return "access-control-allow-origin: $o\r\nvary: origin\r\n$expose" }
+    "vary: origin\r\n"
+}
+
+priv fn Link.answer<S>(mut l: Link, r: Request, options: Options, versions: [u16], mut lives: Vec<Live<S>>, mut count: u64, fresh: () -> S)
+    needs { std.sys.Random } fails { std.sys.IoError }
+{
+    let origin = l.header(r.head, "origin")
+    let extra = cors(options, origin)
+    let path = http.path(l.wire.input.view_of(), r.head).clone()
+    let keep = r.head.keep_alive
+    if path != options.path {
+        let healthy = options.health && path == "/health" && r.head.method is .Get
+        l.respond(if healthy { 200 } else { 404 }, "$TEXT$extra", if healthy { "ok" } else { "" }, keep)
+    } else {
+        match r.head.method {
+            .Post => l.post(r, extra, versions, mut lives, mut count, fresh)?
+            .Get => if r.head.upgrade && same(l.header(r.head, "upgrade"), "websocket") {
+                if origin is .Some(o) && !options.origins.contains("*") && !options.origins.contains(o) {
+                    l.respond(403, "$TEXT$extra", "WebSocket origin not allowed", keep)
+                } else { l.upgrade(r, extra, versions, mut lives, mut count, fresh)? }
+            } else { l.events(r, extra, mut lives) }
+            .Delete => match l.live_of(r.head, lives) {
+                .Ok(i) => { lives[i].gone = true; l.respond(202, extra, "", keep) }
+                .Err(status) => l.respond(status, "$TEXT$extra", missing(status), keep)
+            }
+            .Options => if options.origins.len() == 0 { l.respond(405, "allow: GET,POST,DELETE\r\n", "", keep) } else {
+                l.respond(200, "${extra}access-control-allow-methods: GET,POST,DELETE,OPTIONS\r\naccess-control-allow-headers: content-type,accept,acp-connection-id,acp-session-id\r\n", "", keep)
+            }
+            _ => l.respond(405, "allow: GET,POST,DELETE\r\n$extra", "", keep)
+        }
+    }
+    l.wire.input.consume(r.len)
+}
+
+priv fn same(a: Option<str>, b: str) -> bool { a is .Some(x) && x.trim().eq_ignore_ascii_case(b) }
+
+/// The connection a request names, or the status to answer with.
+priv fn Link.live_of<S>(l: Link, head: http.RequestHead, lives: Vec<Live<S>>) -> Result<u64, u16> {
+    let .Some(id) = l.header(head, "acp-connection-id") else { return .Err(400) }
+    for i in 0..lives.len() { if lives[i].id == id && !lives[i].gone { return .Ok(i) } }
+    .Err(404)
+}
+
+priv fn missing(status: u16) -> str { if status == 400 { "Acp-Connection-Id header required" } else { "" } }
+
+/// One message from the client. Only `initialize` is answered here; other answers come as events.
+priv fn Link.post<S>(mut l: Link, r: Request, extra: str, versions: [u16], mut lives: Vec<Live<S>>, mut count: u64, fresh: () -> S)
+    needs { std.sys.Random } fails { std.sys.IoError }
+{
+    let keep = r.head.keep_alive
+    let plain = "$TEXT$extra"
+    if !(l.header(r.head, "content-type") ?? "").starts_with("application/json") {
+        l.respond(415, plain, "Content-Type must be application/json", keep)
+        return
+    }
+    let text = r.body.to_str() ?? { l.respond(400, plain, "Invalid JSON-RPC: not UTF-8", keep); return }
+    if text.trim().starts_with("[") {
+        l.respond(400, "$JSON$extra", "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"batches are not supported\"}}", keep)
+        return
+    }
+    let seen = acp.net.look(text)
+    if seen is .Request { id, method, .. } && method == "initialize" {
+        let i = open(mut lives, mut count, versions, fresh)?
+        lives[i].first = .Some(id.clone())
+        lives[i].agent.peer.feed_message(text)
+        l.use = .Waiting { n: lives[i].n, keep }
+        return
+    }
+    let i: u64 = match l.live_of(r.head, lives) {
+        .Ok(i) => i
+        .Err(status) => { l.respond(status, plain, missing(status), keep); return }
+    }
+    let named = l.header(r.head, "acp-session-id")
+    let routed: Result<str, str> = match seen {
+        .Request { method, params, .. } => routed(text, method, params, named)
+        .Note { method, params } => routed(text, method, params, named)
+        _ => .Ok(text.clone())
+    }
+    match routed {
+        .Err(why) => l.respond(400, plain, why, keep)
+        .Ok(message) => {
+            if seen is .Request { id, method, params } {
+                let session = acp.net.session_of(method, params)
+                if session.is_none() && !acp.net.is_general(method, params) { session = named }
+                lives[i].routes.push(Route { id: id.clone(), session, method: method.clone() })
+            }
+            lives[i].agent.peer.feed_message(message)
+            l.respond(202, extra, "", keep)
+        }
+    }
+}
+
+/// The message with the session from the header in its parameters, or what is wrong with them.
+priv fn routed(text: str, method: str, params: Option<str>, named: Option<str>) -> Result<str, str> {
+    if acp.net.is_general(method, params) { return .Ok(text.clone()) }
+    let given: Option<std.json.Value> = acp.wire.at<std.json.Value>(params ?? "{}", "sessionId")
+    if named is .Some(want) {
+        if (params ?? "{}").trim().starts_with("[") { return .Err("Acp-Session-Id header requires object params") }
+        if given is .Some(.Str(have)) {
+            return if have == want { .Ok(text.clone()) } else { .Err("Acp-Session-Id header does not match params.sessionId") }
+        }
+        if given.is_some() { return .Err("params.sessionId must be a string") }
+        return with_session(text, params, want)
+    }
+    if acp.net.needs_session(method) && !(given is .Some(.Str(_))) { return .Err("Acp-Session-Id header required") }
+    .Ok(text.clone())
+}
+
+priv fn with_session(text: str, params: Option<str>, session: str) -> Result<str, str> {
+    try {
+        let whole: std.json.Value = std.json.decode(text)?
+        let inner: std.json.Value = std.json.decode(params ?? "{}")?
+        let filled = std.json.object()
+        filled.push("sessionId", .Str(session.clone()))
+        if inner is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "sessionId" { filled.push(keys[i], values[i].clone()) } } }
+        let out = std.json.object()
+        if whole is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "params" { out.push(keys[i], values[i].clone()) } } }
+        out.push("params", filled.finish())
+        .Ok(std.json.encode(out.finish()))
+    } catch { std.json.Bad { .. } => .Err("Invalid JSON-RPC") }
+}
+
+/// Opens the connection's event stream or that of a session.
+priv fn Link.events<S>(mut l: Link, r: Request, extra: str, mut lives: Vec<Live<S>>) {
+    let keep = r.head.keep_alive
+    let plain = "$TEXT$extra"
+    if !(l.header(r.head, "accept") ?? "").contains("text/event-stream") {
+        l.respond(406, plain, "client must accept text/event-stream", keep)
+        return
+    }
+    let i: u64 = match l.live_of(r.head, lives) {
+        .Ok(i) => i
+        .Err(status) => { l.respond(status, plain, missing(status), keep); return }
+    }
+    let session = l.header(r.head, "acp-session-id")
+    let at = lives[i].stream(session) ?? {
+        let early: u64 = 0
+        for s in lives[i].streams { if !s.known { early += 1 } }
+        // A WebSocket's connection has no streams to read here.
+        if early >= MAX_EARLY || lives[i].streams[0].session == .Some(SOCKET) { l.respond(404, plain, "unknown Acp-Session-Id", keep); return }
+        lives[i].streams.push(Stream { session: session.clone() })
+        lives[i].streams.len() - 1
+    }
+    if lives[i].streams[at].reader != 0 { l.respond(409, plain, "outbound stream already has a subscriber", keep); return }
+    lives[i].streams[at].reader = l.wire.token
+    let echo: str = if session is .Some(s) { "acp-session-id: $s\r\n" } else { "" }
+    l.wire.output.push_str("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n${extra}acp-connection-id: ${lives[i].id}\r\n${echo}connection: close\r\n\r\n")
+    l.use = .Events { n: lives[i].n }
+}
+
+priv fn Link.upgrade<S>(mut l: Link, r: Request, extra: str, versions: [u16], mut lives: Vec<Live<S>>, mut count: u64, fresh: () -> S)
+    needs { std.sys.Random } fails { std.sys.IoError }
+{
+    let key = l.header(r.head, "sec-websocket-key") ?? ""
+    if (l.header(r.head, "sec-websocket-version") ?? "") != "13" || key.len() == 0 {
+        l.respond(426, "sec-websocket-version: 13\r\n$TEXT$extra", "a WebSocket version 13 upgrade is required", r.head.keep_alive)
+        return
+    }
+    let i = open(mut lives, mut count, versions, fresh)?
+    lives[i].streams[0].session = .Some(SOCKET)
+    lives[i].streams[0].reader = l.wire.token
+    l.wire.output.push_str("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n${extra}acp-connection-id: ${lives[i].id}\r\nsec-websocket-accept: ${http.websocket_accept_key(key)}\r\n\r\n")
+    l.use = .Socket { n: lives[i].n, frames: acp.net.Frames.new(false) }
+}
+
+/// Hands over what the agent has for this client. `false` ends the HTTP connection.
+priv fn Link.write<S>(mut l: Link, options: Options, mut lives: Vec<Live<S>>, now: u64) -> bool needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    l.wire.flush()
+    if l.wire.ended { return false }
+    let quiet = now - std.num.min(l.at, now)
+    match l.use {
+        .Requests => quiet < options.idle_ns
+        .Waiting { n, keep } => {
+            // Requests sent behind it wait, but not without limit.
+            if l.wire.input.len() > options.max_body + 65_536 { return false }
+            let .Some(i) = find(lives, n) else { return false }
+            if lives[i].answer is .Some(a) {
+                let (body, ok) = a
+                let extra = cors(options, .None)
+                let id: str = if ok { "acp-connection-id: ${lives[i].id}\r\n" } else { "" }
+                l.respond(200, "$JSON$extra$id", body, keep)
+                lives[i].answer = .None
+                if !ok { lives[i].gone = true }
+                l.again = l.wire.input.len() > 0
+            }
+            true
+        }
+        .Events { n } => {
+            let .Some(i) = numbered(lives, n) else { return false }
+            let .Some(at) = lives[i].read_by(l.wire.token) else { return false }
+            while l.wire.pending() < AHEAD && lives[i].streams[at].lines.len() > 0 {
+                for line in lives[i].streams[at].take() {
+                    l.wire.output.push_str("data: ")
+                    l.wire.output.push_str(line)
+                    l.wire.output.push_str("\n\n")
+                }
+                l.at = now
+            }
+            if quiet >= options.beat_ns { l.wire.output.push_str(":\n\n"); l.at = now }
+            if lives[i].gone { l.use = .Last { linger: false } }
+            true
+        }
+        .Socket { n, frames } => {
+            let .Some(i) = find(lives, n) else {
+                let f = acp.net.Frames.new(false)
+                f.end(mut l.wire, 1001)?
+                l.use = .Last { linger: true }
+                return true
+            }
+            while l.wire.pending() < AHEAD && lives[i].streams[0].lines.len() > 0 {
+                for line in lives[i].streams[0].take() { frames.send_text(mut l.wire, line)? }
+            }
+            true
+        }
+        .Last { linger } => !(l.wire.is_flushed() && (!linger || quiet > 1_000_000_000))
+    }
+}
+
+/// Lets go of what the HTTP connection was used for.
+priv fn Link.leave<S>(l: Link, mut lives: Vec<Live<S>>) {
+    for v in 0..lives.len() {
+        if l.use is .Waiting { n, .. } && lives[v].n == n { lives[v].gone = true }
+        if lives[v].read_by(l.wire.token) is .Some(at) {
+            lives[v].streams[at].reader = 0
+            if lives[v].streams[0].session == .Some(SOCKET) { lives[v].gone = true }
+            // A stream for a session the agent never named exists only while it is read.
+            if !lives[v].streams[at].known || lives[v].streams[at].over { let _ = try lives[v].streams.remove(at) }
+        }
+    }
+}
+
+/// Marks the one stream of a WebSocket. No session has this ID, since a header cannot carry it.
+const SOCKET: str = "\n"
+
+priv fn Live.stream<S>(v: Live<S>, session: Option<str>) -> Option<u64> {
+    for i in 0..v.streams.len() { if v.streams[i].session == session && !v.streams[i].over { return .Some(i) } }
+    .None
+}
+
+priv fn Live.read_by<S>(v: Live<S>, token: u64) -> Option<u64> {
+    for i in 0..v.streams.len() { if v.streams[i].reader == token { return .Some(i) } }
+    .None
+}
+
+/// [[Live.stream]], or else the one that is over.
+priv fn Live.any_stream<S>(v: Live<S>, session: str) -> Option<u64> {
+    let found = v.stream(.Some(session.clone()))
+    if found.is_some() { return found }
+    for i in 0..v.streams.len() { if v.streams[i].session == .Some(session.clone()) { return .Some(i) } }
+    .None
+}
+
+/// The stream of a session the agent has named.
+priv fn Live.known<S>(mut v: Live<S>, session: str) -> u64 {
+    let i = v.any_stream(session) ?? {
+        v.streams.push(Stream { session: .Some(session.clone()) })
+        v.streams.len() - 1
+    }
+    v.streams[i].known = true
+    v.streams[i].over = false
+    i
+}
+
+priv fn Stream.take(mut s: Stream) -> Vec<str> { s.size = 0; std.mem.replace(mut s.lines, Vec.new()) }
+
+/// Sorts what the agent has written into the streams.
+priv fn Live.route<S>(mut v: Live<S>) {
+    if v.agent.peer.output.len() == 0 { return }
+    let out = std.mem.replace(mut v.agent.peer.output, std.bytes.Bytes.new())
+    let from: u64 = 0
+    while from < out.len() {
+        let end = std.bytes.find_byte(out.view_of(), from, out.len(), '\n')
+        v.sort(out.to_str_range(from, end) ?? "")
+        from = end + 1
+    }
+    let size: u64 = 0
+    for s in v.streams { size += s.size }
+    if size > MAX_WAITING { v.gone = true }
+}
+
+priv fn Live.sort<S>(mut v: Live<S>, line: str) {
+    if v.streams[0].session == .Some(SOCKET) { v.streams[0].add(line); return }
+    let to: u64 = match acp.net.look(line) {
+        .Request { method, params, .. } => if acp.net.session_of(method, params) is .Some(s) { v.known(s) } else { 0 }
+        .Note { method, params } => if acp.net.session_of(method, params) is .Some(s) { v.known(s) } else { 0 }
+        .Answer { id, ok, session } => {
+            if v.first is .Some(f) && f == id {
+                v.first = .None
+                v.answer = .Some((line.clone(), ok))
+                return
+            }
+            v.answered(id, ok, session)
+        }
+        .Broken => 0
+    }
+    v.streams[to].add(line)
+}
+
+/// The stream for the answer to one of the client's requests. It also says which sessions there are.
+priv fn Live.answered<S>(mut v: Live<S>, id: jsonrpc.Id, ok: bool, made: Option<str>) -> u64 {
+    let at: u64 = 0
+    while at < v.routes.len() && v.routes[at].id != id { at += 1 }
+    let route = v.routes.remove(at) ?? return 0
+    // Known before the client reads of it, so that its GET finds the stream.
+    if ok && acp.net.opens_session(route.method) && made is .Some(s) { let _ = v.known(s) }
+    let .Some(session) = route.session else { return 0 }
+    let to = v.any_stream(session)
+    if !ok { return to ?? 0 }
+    if route.method == "session/close" || route.method == "session/delete" {
+        let .Some(i) = to else { return 0 }
+        if v.streams[i].reader != 0 {
+            v.streams[i].over = true
+            return i
+        }
+        let _ = try v.streams.remove(i)
+        return 0
+    }
+    let _ = v.known(session)
+    // Without a stream so far nobody reads one, so the connection's gets it.
+    to ?? 0
+}
+
+priv fn Stream.add(mut s: Stream, line: str) {
+    s.size += line.len()
+    s.lines.push(line.clone())
+}

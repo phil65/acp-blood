@@ -1,0 +1,49 @@
+/// What the HTTP transport has to know about a message to choose its stream, as the Rust crate
+/// `agent-client-protocol-http` does it.
+namespace acp.net
+
+pub enum Seen {
+    Request { id: jsonrpc.Id, method: str, params: Option<str> }
+    Note { method: str, params: Option<str> }
+    /// `session` is the `sessionId` of its result.
+    Answer { id: jsonrpc.Id, ok: bool, session: Option<str> }
+    Broken
+}
+
+pub fn look(line: [u8]) -> Seen {
+    match acp.read_message(line) {
+        .Ok(.Request(r)) => .Request { id: r.id, method: r.method, params: r.params }
+        .Ok(.Notification(n)) => .Note { method: n.method, params: n.params }
+        .Ok(.Response(r)) => match r.outcome {
+            .Result { raw } => .Answer { id: r.id, ok: true, session: acp.wire.at<str>(raw, "sessionId") }
+            .Error(_) => .Answer { id: r.id, ok: false, session: .None }
+        }
+        .Err(_) => .Broken
+    }
+}
+
+/// Belongs to the connection even when it names a session: `$/` messages, and a proxy's
+/// `$/cancel_request` for its successor.
+pub fn is_general(method: str, params: Option<str>) -> bool {
+    method.starts_with("$/") || (method == "proxy/successor" && acp.wire.at<str>(params ?? "{}", "method") == .Some("$/cancel_request"))
+}
+
+/// The session a request or notification is about.
+pub fn session_of(method: str, params: Option<str>) -> Option<str> {
+    if is_general(method, params) { .None } else { acp.wire.at<str>(params ?? "{}", "sessionId") }
+}
+
+const NEEDS_SESSION: [str; 16] = [
+    "session/archive", "session/cancel", "session/close", "session/delete", "session/fork", "session/load",
+    "session/prompt", "session/resume", "session/rewind", "session/set_config_option", "session/set_mode",
+    "session/set_title", "session/status", "session/unarchive", "terminal/cancel", "tool_call/cancel",
+]
+
+/// Whether the parameters of `method` must name a session, in v1 or v2.
+pub fn needs_session(method: str) -> bool {
+    for m in NEEDS_SESSION { if m == method { return true } }
+    false
+}
+
+/// Whether the result of `method` names a session that did not exist before.
+pub fn opens_session(method: str) -> bool { method == "session/new" || method == "session/fork" }

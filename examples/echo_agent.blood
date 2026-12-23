@@ -2,7 +2,8 @@
 ///
 ///     blood build acp.echo.main -o build/echo-agent
 ///
-/// With `--v1` it knows only v1.
+/// With `--v1` it knows only v1. With `--http PORT` it serves HTTP and WebSocket on this machine at
+/// `/acp` instead of stdio, and prints the port, which is free to choose for the system when it is 0.
 ///
 /// Prompts it treats specially: `wait` runs until it is cancelled, and `ask` asks for permission.
 namespace acp.echo
@@ -242,7 +243,16 @@ pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let state = State {}
         let versions: Vec<u16> = [1, 2]
-        if std.os.args().len() > 0 && std.os.args()[0] == "--v1" { versions = [1] }
+        let args = std.os.args()
+        if args.contains("--v1") { versions = [1] }
+        if args.len() > 1 && args[args.len() - 2] == "--http" {
+            let port = std.num.parse_u16(args[args.len() - 1]) ?? fail std.sys.io(.Invalid, "the port is no number")
+            let listener = http.listen_on(0x7f00_0001, port)?
+            defer std.sys.Net.close(move listener) ?? ()
+            std.sys.Stdio.write_out("${std.sys.Net.local_port(listener)?}\n")?
+            acp.server.serve(listener, acp.server.Options {}, versions, || State {}) { mut s, move e, mut a => s.on(e, mut a) }?
+            return
+        }
         acp.serve(mut state, versions) { mut s, move e, mut a => s.on(e, mut a) }?
     }
 }

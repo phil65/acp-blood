@@ -40,6 +40,16 @@ pub fn Peer.feed(mut p: Peer, bytes: [u8]) {
     p.input.push_bytes(bytes)
 }
 
+/// Adds one whole message, which may contain line breaks between its tokens.
+pub fn Peer.feed_message(mut p: Peer, message: [u8]) {
+    if std.bytes.find_byte(message, 0, message.len(), '\n') == message.len() { p.feed(message) } else {
+        let line = message.to_vec()
+        for i in 0..line.len() { if line[i] == '\n' { line[i] = ' ' } }
+        p.feed(line)
+    }
+    p.feed("\n")
+}
+
 /// The next complete message. A line that is no valid message is answered with an error and
 /// skipped, unless it looks like a response: answering those could go on forever.
 pub fn Peer.next(mut p: Peer) -> Option<jsonrpc.Message> {
@@ -89,7 +99,7 @@ priv fn Peer.next_line(mut p: Peer) -> Option<(u64, u64)> {
     }
 }
 
-priv fn read_message(line: [u8]) -> Result<jsonrpc.Message, jsonrpc.RpcError> {
+fn read_message(line: [u8]) -> Result<jsonrpc.Message, jsonrpc.RpcError> {
     try { .Ok(jsonrpc.parse_message_bytes_with(line, LIMITS)?) } catch {
         jsonrpc.Error { kind, message, .. } => .Err(
             if kind is .ParseError { jsonrpc.RpcError.parse_error() } else { jsonrpc.RpcError.invalid_request_msg(message.clone()) },

@@ -1,0 +1,566 @@
+/// Reaches an agent over Streamable HTTP or WebSocket. [[connect]] gives the same [[acp.Client]] as a
+/// child process does; a task of its own moves the messages. It behaves like the Rust crate
+/// `agent-client-protocol-http` 5.9.0, but speaks only HTTP/1.1.
+namespace acp.remote
+
+pub struct Options {
+    /// Sent with every request, such as `("authorization", "Bearer …")`.
+    pub headers: Vec<(str, str)> = Vec.new()
+    /// Use the URL as it is. Otherwise its path gets `/acp` at the end unless it has it.
+    pub exact: bool = false
+    /// How long a new connection may take, in nanoseconds.
+    pub connect_ns: u64 = 10_000_000_000
+    /// The certificates to trust for `https` and `wss`, instead of those this machine trusts.
+    pub roots: Option<tls.TrustStore> = .None
+}
+
+const LAST_WORDS: u64 = 5_000_000_000
+
+/// Runs `body` with a client for the agent at `url` (`http`, `https`, `ws` or `wss`), then ends the
+/// connection. When the connection breaks, calls fail with [[acp.CallError.Closed]] and `connect`
+/// itself with the reason. `body` handles its own failures, or returns them in a `Result`.
+pub fn connect<T>(url: str, options: Options, body: (mut acp.Client) -> T) -> T
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let (target, socket) = endpoint(url, options)?
+    let leaving: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move leaving)
+    let arriving: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let arrived = arriving.sink()
+    defer std.sync.Sink.release(move arrived)
+    // The task owns its poller, and hands over what wakes it.
+    let wakers: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(1)
+    defer empty(move wakers)
+    scope {
+        let task = fork { run(leaving, arrived, wakers, target, socket, options)? }
+        let got = try wakers.recv()
+        let waker: Option<std.sys.Waker> = match move got { .Ok(w) => .Some(w), .Err(_) => .None }
+        let c = acp.Client.over(acp.Pipe { input: move arriving, output: leaving.sink(), waker: move waker })
+        let result = body(mut c)
+        c.close()
+        // The reason the connection broke says more than the call that noticed.
+        std.tasks.Task.join(move task)?
+        result
+    }
+}
+
+priv fn empty(move wakers: std.sync.Channel<std.sys.Waker>) {
+    std.sync.Channel.close_drain(move wakers) { move w => std.sys.Waker.release(move w) }
+}
+
+priv fn endpoint(url: str, options: Options) -> (http.Url, bool) fails { std.sys.IoError } {
+    let socket = url.starts_with("ws://") || url.starts_with("wss://")
+    let plain: str = if socket { "http${url[2..url.len()]}" } else { url.clone() }
+    let target = http.parse_url(plain) ?? fail std.sys.io(.Invalid, "not an http, https, ws or wss URL: $url")
+    if !options.exact {
+        let parts = (try target.target.split_once("?")).ok()
+        let path: str = if parts is .Some(p) { p.before.clone() } else { target.target.clone() }
+        while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+        if !path.ends_with("/acp") { path.push("/acp") }
+        target.target = if parts is .Some(p) { "$path?${p.after}" } else { path }
+    }
+    (target, socket)
+}
+
+/// A response as it comes in.
+priv struct Reply {
+    head: Option<http.ReplyHead> = .None
+    chunks: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    left: u64 = 0
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    done: bool = false
+}
+
+/// Takes what `w` has read of it.
+priv fn Reply.read(mut r: Reply, mut w: acp.net.Wire) fails { std.sys.IoError } {
+    while r.head.is_none() {
+        let end = head_end(w.input.view_of())
+        if end == 0 {
+            if w.ended { fail std.sys.io(.UnexpectedEof, "the server closed the connection without an answer") }
+            if w.input.len() > 65_536 { fail std.sys.io(.Invalid, "the head of the response is too long") }
+            return
+        }
+        let head = http.parse_reply_head(w.input.view_of()[0..end], false) ?? fail std.sys.io(.Invalid, "the response is no HTTP")
+        w.input.consume(end)
+        // `100 Continue` and the like come before the real one.
+        if head.status < 200 && head.status != 101 { continue }
+        if head.framing is .Sized { len } { r.left = len }
+        r.done = head.framing is .Empty || (head.framing is .Sized { len } && len == 0)
+        r.head = .Some(head)
+    }
+    if r.done { return }
+    let .Some(head) = r.head else { return }
+    match head.framing {
+        .Chunked => {
+            let n = r.chunks.feed(w.input.view_of(), mut r.body) ?? fail std.sys.io(.Invalid, "the chunks of the response are broken")
+            w.input.consume(n)
+            r.done = r.chunks.is_done()
+        }
+        .Sized { .. } => {
+            let n = std.num.min(r.left, w.input.len())
+            r.body.push_bytes(w.input.view_of()[0..n])
+            w.input.consume(n)
+            r.left -= n
+            r.done = r.left == 0
+        }
+        _ => {
+            r.body.push_bytes(w.input.view_of())
+            w.input.clear()
+        }
+    }
+    if w.ended { r.done = true }
+}
+
+/// The offset after the empty line that ends a head, or 0.
+priv fn head_end(b: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + 3 < b.len() {
+        i = std.bytes.find_byte(b, i, b.len(), '\r')
+        if i + 3 < b.len() && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { return i + 4 }
+        i += 1
+    }
+    0
+}
+
+priv fn Reply.header(r: Reply, name: str) -> Option<str> {
+    let .Some(h) = r.head else { return .None }
+    for line in h.headers.split("\r\n") {
+        if (try line.split_once(":")) is .Ok(p) && p.before.eq_ignore_ascii_case(name) { return .Some(p.after.trim().clone()) }
+    }
+    .None
+}
+
+priv fn Reply.failure(r: Reply) -> std.sys.IoError {
+    let status: u16 = if r.head is .Some(h) { h.status } else { 0 }
+    let why = r.body.to_str() ?? ""
+    std.sys.io(.Invalid, "HTTP $status: $why")
+}
+
+priv struct Post { body: str, session: Option<str>, first: bool }
+
+/// Requests that go out one after the other over one HTTP connection. Answers to the agent have a
+/// lane of their own, since the agent may need one before it takes the next request.
+priv struct Lane { wire: Vec<acp.net.Wire>, queue: Vec<Post>, reply: Reply, busy: bool }
+
+priv fn Lane.new() -> Lane { Lane { wire: Vec.new_linear(), queue: Vec.new(), reply: Reply {}, busy: false } }
+
+priv fn Lane.is_idle(l: Lane) -> bool { !l.busy && l.queue.len() == 0 }
+
+/// One event stream.
+priv struct Reader {
+    wire: acp.net.Wire
+    session: Option<str>
+    reply: Reply
+    events: Events
+}
+
+/// Reads the text of an event stream.
+priv struct Events {
+    /// No line ends between the start of the text and here.
+    scanned: u64 = 0
+    /// The data of the event being read.
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv struct Asked { id: jsonrpc.Id, method: str, session: Option<str> }
+
+priv struct Net {
+    watch: acp.net.Watch
+    arrived: std.sync.Sink<Vec<u8>>
+    target: http.Url
+    options: Options
+    cookies: http.CookieJar
+    /// The one connection of a WebSocket.
+    socket: Vec<acp.net.Wire>
+    frames: acp.net.Frames
+    started: bool
+    /// The ID of the ACP connection.
+    id: Option<str>
+    /// The first message, requests and notifications.
+    calls: Lane
+    answers: Lane
+    readers: Vec<Reader>
+    asked: Vec<Asked>
+    /// Nothing more will come.
+    over: bool
+}
+
+/// Moves messages between the client and the network until one of them ends.
+priv fn run(leaving: std.sync.Channel<Vec<u8>>, arrived: std.sync.Sink<Vec<u8>>, wakers: std.sync.Channel<std.sys.Waker>, target: http.Url, socket: bool, options: Options)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+{
+    // Only when this ends does the client learn that nothing more comes.
+    defer std.sync.Sink.close(arrived)
+    defer std.sync.Channel.close(wakers)
+    let cookies = http.CookieJar.new()?
+    let n = Net {
+        watch: acp.net.Watch.open()?, arrived: arrived.share(), target: target.clone(), options: options.clone(), cookies, socket: Vec.new_linear(), frames: acp.net.Frames.new(true),
+        started: false, id: .None, calls: Lane.new(), answers: Lane.new(), readers: Vec.new_linear(), asked: Vec.new(), over: false,
+    }
+    defer Net.close(move n)
+    let refused = wakers.send(n.watch.waker()?)
+    match move refused {
+        .Ok(_) => {}
+        .Err(.Closed { item }) => std.sys.Waker.release(move item)
+        .Err(.Full { item }) => std.sys.Waker.release(move item)
+    }
+    if socket { n.upgrade()? }
+    // The time by which the rest has to be out, once the client is done.
+    let deadline: Option<u64> = .None
+    while !n.over {
+        while deadline is .None {
+            match leaving.try_recv() {
+                .Ok(bytes) => {
+                    let from: u64 = 0
+                    while from < bytes.len() {
+                        let end = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+                        n.queue(std.text.from_utf8_slice(bytes[from..end]) ?? "")?
+                        from = end + 1
+                    }
+                }
+                .Err(.Empty) => break
+                .Err(.Closed) => deadline = .Some(std.sys.Clock.now() + LAST_WORDS)
+            }
+        }
+        n.start()?
+        n.flush()
+        let left = std.u64.MAX
+        if deadline is .Some(d) {
+            let now = std.sys.Clock.now()
+            if now >= d || n.is_done() { break }
+            left = d - now
+        }
+        let ready = n.watch.wait(left)?
+        n.read(ready)?
+    }
+    n.farewell()?
+}
+
+priv fn Net.is_done(n: Net) -> bool {
+    if n.socket.len_linear() > 0 { return n.socket[0].is_flushed() }
+    n.calls.is_idle() && n.answers.is_idle()
+}
+
+priv fn Net.close(move n: Net) needs { std.sys.Net, std.sys.Poll } {
+    let Net { watch, arrived, socket, calls, answers, readers, .. } = move n
+    let Lane { wire: a, .. } = move calls
+    let Lane { wire: b, .. } = move answers
+    (move socket).drain_with { move w => watch.drop(move w) }
+    (move a).drain_with { move w => watch.drop(move w) }
+    (move b).drain_with { move w => watch.drop(move w) }
+    (move readers).drain_with { move r => let Reader { wire, .. } = move r; watch.drop(move wire) }
+    watch.close()
+    std.sync.Sink.release(move arrived)
+}
+
+priv fn Net.flush(mut n: Net) needs { std.sys.Net, std.sys.Poll } {
+    if n.socket.len_linear() > 0 { n.watch.update(mut n.socket[0]) }
+    if n.calls.wire.len_linear() > 0 { n.watch.update(mut n.calls.wire[0]) }
+    if n.answers.wire.len_linear() > 0 { n.watch.update(mut n.answers.wire[0]) }
+    for i in 0..n.readers.len_linear() { n.watch.update(mut n.readers[i].wire) }
+}
+
+/// The head of a request. `more` are whole lines.
+priv fn Net.head(n: Net, method: str, more: str) -> str needs { std.sys.Clock } {
+    let secure = n.target.scheme is .Https
+    let port: str = if n.target.port == (if secure { 443 } else { 80 }) { "" } else { ":${n.target.port}" }
+    let out = "$method ${n.target.target} HTTP/1.1\r\nhost: ${n.target.host}$port\r\n$more"
+    if n.id is .Some(id) { out.push("acp-connection-id: $id\r\n") }
+    for h in n.options.headers { out.push("${h.0}: ${h.1}\r\n") }
+    if n.cookies.cookie_header(n.target.host, n.target.target, secure, seconds()) is .Some(c) { out.push("cookie: $c\r\n") }
+    out.push("\r\n")
+    out
+}
+
+priv fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn Net.keep_cookies(mut n: Net, r: Reply) needs { std.sys.Clock } {
+    let .Some(h) = r.head else { return }
+    for line in h.headers.split("\r\n") {
+        if (try line.split_once(":")) is .Ok(p) && p.before.eq_ignore_ascii_case("set-cookie") {
+            let _ = n.cookies.store_set_cookie(n.target.host, n.target.target, n.target.scheme is .Https, p.after.trim(), seconds())
+        }
+    }
+}
+
+/// Opens the WebSocket.
+priv fn Net.upgrade(mut n: Net)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+{
+    let key = acp.net.key()?
+    let head = n.head("GET", "connection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: $key\r\n")
+    n.socket.push_linear(n.watch.dial(n.target, n.options.connect_ns, n.options.roots)?)
+    n.socket[0].output.push_str(head)
+    let reply = Reply {}
+    let deadline = std.sys.Clock.now() + n.options.connect_ns
+    while !reply.done {
+        n.watch.update(mut n.socket[0])
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, "the WebSocket's handshake") }
+        let _ = n.watch.wait(deadline - now)?
+        n.socket[0].fill()
+        // Messages may follow the head at once, so nothing after it is taken here.
+        reply.read(mut n.socket[0])?
+    }
+    if !(reply.head is .Some(h) && h.status == 101) { fail reply.failure() }
+    let upgrades = reply.header("upgrade") is .Some(u) && u.eq_ignore_ascii_case("websocket")
+    if !upgrades || reply.header("sec-websocket-accept") != .Some(http.websocket_accept_key(key)) || reply.header("sec-websocket-extensions").is_some() {
+        fail std.sys.io(.Invalid, "the server's WebSocket handshake is wrong")
+    }
+}
+
+/// Takes one message from the client.
+priv fn Net.queue(mut n: Net, line: str) needs { std.sys.Random } fails { std.sys.IoError } {
+    if n.socket.len_linear() > 0 { n.frames.send_text(mut n.socket[0], line)?; return }
+    let post = Post { body: line.clone(), session: .None, first: false }
+    match acp.net.look(line) {
+        .Request { id, method, params } => {
+            if (method == "initialize") == n.started {
+                fail std.sys.io(.Invalid, if n.started { "HTTP allows only one `initialize`" } else { "the first message must be `initialize`" })
+            }
+            post.first = !n.started
+            n.started = true
+            post.session = acp.net.session_of(method, params)
+            n.asked.push(Asked { id, method, session: post.session.clone() })
+        }
+        .Note { method, params } => post.session = acp.net.session_of(method, params)
+        _ => { n.answers.queue.push(post.clone()); return }
+    }
+    if !n.started { fail std.sys.io(.Invalid, "the first message must be `initialize`") }
+    n.calls.queue.push(post)
+}
+
+/// Sends what can be sent now.
+priv fn Net.start(mut n: Net)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+{
+    if !n.answers.busy && n.answers.queue.len() > 0 && n.id.is_some() {
+        let p = n.answers.queue.remove(0) ?? return
+        let head = n.post_head(p)
+        send(mut n.answers, mut n.watch, n.target, n.options, head, p.body)?
+    }
+    if n.calls.busy || n.calls.queue.len() == 0 { return }
+    let p = n.calls.queue[0]
+    if !p.first && n.id.is_none() { return }
+    // What the agent says about a session must have somewhere to go before it is asked anything.
+    if p.session is .Some(s) && !n.reads(p.session) { n.listen(.Some(s.clone()))? }
+    for r in n.readers.view_linear() { if r.reply.head.is_none() { return } }
+    let head = n.post_head(p)
+    let body = p.body.clone()
+    let _ = n.calls.queue.remove(0) ?? return
+    send(mut n.calls, mut n.watch, n.target, n.options, head, body)?
+}
+
+priv fn Net.post_head(n: Net, p: Post) -> str needs { std.sys.Clock } {
+    let session: str = if p.session is .Some(s) { "acp-session-id: $s\r\n" } else { "" }
+    n.head("POST", "content-type: application/json\r\naccept: application/json\r\ncontent-length: ${p.body.len()}\r\n$session")
+}
+
+priv fn Net.reads(n: Net, session: Option<str>) -> bool {
+    for r in n.readers.view_linear() { if r.session == session { return true } }
+    false
+}
+
+/// Sends a request, over the lane's connection if the server has kept it open.
+priv fn send(mut l: Lane, mut watch: acp.net.Watch, target: http.Url, options: Options, head: str, body: str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+{
+    if l.wire.len_linear() > 0 {
+        // The server may have closed it since; that is only seen by reading.
+        l.wire[0].fill()
+        if l.wire[0].ended { drop(mut l.wire, mut watch) }
+    }
+    if l.wire.len_linear() == 0 { l.wire.push_linear(watch.dial(target, options.connect_ns, options.roots)?) }
+    l.wire[0].output.push_str(head)
+    l.wire[0].output.push_str(body)
+    l.reply = Reply {}
+    l.busy = true
+}
+
+priv fn drop(mut wires: Vec<acp.net.Wire>, mut watch: acp.net.Watch) needs { std.sys.Net, std.sys.Poll } {
+    let got = try wires.pop_linear()
+    if move got is .Ok(w) { watch.drop(move w) }
+}
+
+/// Opens the event stream of the connection or of a session.
+priv fn Net.listen(mut n: Net, session: Option<str>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+{
+    let more: str = if session is .Some(s) { "acp-session-id: $s\r\n" } else { "" }
+    let head = n.head("GET", "accept: text/event-stream\r\ncache-control: no-cache\r\n$more")
+    let wire = n.watch.dial(n.target, n.options.connect_ns, n.options.roots)?
+    wire.output.push_str(head)
+    n.readers.push_linear(Reader { wire, session: session.clone(), reply: Reply {}, events: Events {} })
+}
+
+/// Takes what has come in on the connections in `ready`.
+priv fn Net.read(mut n: Net, ready: Vec<u64>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+{
+    if n.socket.len_linear() > 0 {
+        // Something may have come right behind the handshake, so this does not wait for `ready`.
+        n.socket[0].fill()
+        while n.frames.next(mut n.socket[0])? is .Some(text) { n.tell(text) }
+        if n.frames.is_closing() || n.socket[0].ended { n.over = true }
+        return
+    }
+    if n.answers.busy && ready.contains(n.answers.wire[0].token) {
+        if take(mut n.answers)? { n.finished(false)? }
+    }
+    if n.calls.busy && ready.contains(n.calls.wire[0].token) {
+        if take(mut n.calls)? { n.finished(true)? }
+    }
+    let i: u64 = 0
+    while i < n.readers.len_linear() {
+        if ready.contains(n.readers[i].wire.token) {
+            n.readers[i].wire.fill()
+            n.readers[i].take()?
+            if n.readers[i].reply.head.is_some() { n.keep_cookies(n.readers[i].reply) }
+            if n.readers[i].reply.head is .Some(h) && h.status != 200 && n.readers[i].reply.done { fail n.readers[i].reply.failure() }
+            while n.readers[i].next() is .Some(text) { n.deliver(text)? }
+            if n.readers[i].reply.done {
+                if n.readers[i].session is .Some(s) { fail std.sys.io(.UnexpectedEof, "the server ended the event stream of session $s") }
+                n.over = true
+            }
+        }
+        i += 1
+    }
+    n.prune()
+}
+
+priv fn take(mut l: Lane) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    l.wire[0].fill()
+    l.reply.read(mut l.wire[0])?
+    l.reply.done
+}
+
+/// The answer to a POST is complete.
+priv fn Net.finished(mut n: Net, call: bool)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+{
+    let reply = if call { std.mem.replace(mut n.calls.reply, Reply {}) } else { std.mem.replace(mut n.answers.reply, Reply {}) }
+    if call { n.calls.busy = false } else { n.answers.busy = false }
+    n.keep_cookies(reply)
+    if reply.head is .Some(h) {
+        let close = h.minor == 0 || h.framing is .UntilClose || (reply.header("connection") is .Some(c) && c.eq_ignore_ascii_case("close"))
+        if close { if call { drop(mut n.calls.wire, mut n.watch) } else { drop(mut n.answers.wire, mut n.watch) } }
+        if h.status < 200 || h.status > 299 { fail reply.failure() }
+    }
+    if !call || n.id.is_some() { return }
+    // That was `initialize`, the only one answered in the response itself.
+    let text = reply.body.to_str() ?? fail std.sys.io(.Invalid, "the answer to `initialize` is not UTF-8")
+    let .Answer { ok, .. } = acp.net.look(text) else { fail std.sys.io(.Invalid, "the answer to `initialize` is no JSON-RPC response") }
+    if ok {
+        let .Some(id) = reply.header("acp-connection-id") else { fail std.sys.io(.Invalid, "the server gave no Acp-Connection-Id") }
+        n.id = .Some(id)
+        n.listen(.None)?
+    } else { n.over = true }
+    n.deliver(text)?
+}
+
+/// Gives the client a message and follows which sessions there are.
+priv fn Net.deliver(mut n: Net, text: str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+{
+    n.tell(text)
+    let .Answer { id, ok, session } = acp.net.look(text) else { return }
+    let at: u64 = 0
+    while at < n.asked.len() && n.asked[at].id != id { at += 1 }
+    let asked = n.asked.remove(at) ?? return
+    if !ok { return }
+    if acp.net.opens_session(asked.method) && session is .Some(_) && !n.reads(session) { n.listen(session)? }
+    // An ended session's stream stays silent from here on; [[Net.prune]] lets go of it.
+    if (asked.method == "session/close" || asked.method == "session/delete") && asked.session.is_some() {
+        for i in 0..n.readers.len_linear() { if n.readers[i].session == asked.session { n.readers[i].session = .Some(ENDED) } }
+    }
+}
+
+/// No session has this ID, since a header cannot carry it.
+const ENDED: str = "\n"
+
+priv fn Net.prune(mut n: Net) needs { std.sys.Net, std.sys.Poll } {
+    let ended = false
+    for r in n.readers.view_linear() { if r.session == .Some(ENDED) { ended = true } }
+    if !ended { return }
+    let kept: Vec<Reader> = Vec.new_linear()
+    while true {
+        let got = try n.readers.pop_linear()
+        match move got {
+            .Err(_) => break
+            .Ok(r) => if r.session == .Some(ENDED) { let Reader { wire, .. } = move r; n.watch.drop(move wire) } else { kept.push_linear(move r) }
+        }
+    }
+    std.mem.swap(mut n.readers, mut kept)
+    (move kept).drain_with { move r => let Reader { wire, .. } = move r; n.watch.drop(move wire) }
+}
+
+priv fn Net.tell(n: Net, text: str) {
+    let bytes: [u8] = text
+    let line = bytes.to_vec()
+    for i in 0..line.len() { if line[i] == '\n' { line[i] = ' ' } }
+    line.push('\n')
+    let _ = n.arrived.send(move line)
+}
+
+priv fn Reader.take(mut r: Reader) fails { std.sys.IoError } { r.reply.read(mut r.wire)? }
+
+priv fn Reader.next(mut r: Reader) -> Option<str> {
+    if !(r.reply.head is .Some(h) && h.status == 200) { return .None }
+    next_event(mut r.events, mut r.reply.body)
+}
+
+/// The data of the next event in `text` that has some. What has been read is taken away.
+priv fn next_event(mut e: Events, mut text: std.bytes.Bytes) -> Option<str> {
+    loop {
+        let n = text.len()
+        let i = e.scanned
+        while i < n && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+        e.scanned = i
+        // The second half of a line break may still be on its way.
+        if i == n || (text.byte(i) == '\r' && i + 1 == n) { return .None }
+        let line = text.to_str_range(0, i) ?? ""
+        text.consume(if text.byte(i) == '\r' && text.byte(i + 1) == '\n' { i + 2 } else { i + 1 })
+        e.scanned = 0
+        if line.len() == 0 {
+            if e.data.len() == 0 { continue }
+            let whole = e.data.to_str() ?? ""
+            e.data.clear()
+            return .Some(whole)
+        }
+        if line.starts_with("data:") {
+            if e.data.len() > 0 { e.data.push_byte('\n') }
+            e.data.push_str(if line.starts_with("data: ") { line[6..line.len()] } else { line[5..line.len()] })
+        }
+        continue
+    }
+}
+
+/// Says goodbye, so that the server need not find out on its own.
+priv fn Net.farewell(mut n: Net) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    if n.socket.len_linear() > 0 {
+        n.frames.end(mut n.socket[0], 1000)?
+        while !n.socket[0].ended {
+            n.watch.update(mut n.socket[0])
+            let now = std.sys.Clock.now()
+            if now >= deadline { return }
+            let _ = n.watch.wait(deadline - now)?
+            n.socket[0].fill()
+            n.socket[0].input.clear()
+        }
+        return
+    }
+    if n.id.is_none() || n.answers.busy { return }
+    let head = n.head("DELETE", "")
+    // It does not matter whether this one arrives.
+    let sent = try send(mut n.answers, mut n.watch, n.target, n.options, head, "")
+    if sent.is_err() { return }
+    while true {
+        n.flush()
+        let now = std.sys.Clock.now()
+        if now >= deadline { return }
+        let _ = n.watch.wait(deadline - now)?
+        if (try take(mut n.answers)).ok() ?? true { return }
+    }
+}

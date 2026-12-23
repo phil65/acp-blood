@@ -1,0 +1,28 @@
+namespace acp.remote
+
+test "the endpoint of a URL" {
+    for c in [
+        ("http://a", "/acp", false), ("https://a/", "/acp", false), ("ws://a:1/x/", "/x/acp", true),
+        ("wss://a/x/acp", "/x/acp", true), ("http://a/x?k=v", "/x/acp?k=v", false),
+    ] {
+        let (target, socket) = endpoint(c.0, Options {})?
+        assert target.target == c.1 && socket == c.2
+    }
+    assert endpoint("http://a/x", Options { exact: true })?.0.target == "/x"
+    assert (try endpoint("ftp://a", Options {})).is_err()
+}
+
+test "events may arrive cut anywhere" (seed: u64) {
+    let whole = std.bytes.of_str(": hello\r\n\r\ndata: a\r\ndata:b\r\n\r\nid: 1\nevent: x\ndata: é\n\ndata\n\n:\n\ndata: c\r\rdata: lost")
+    let e = Events {}
+    let text = std.bytes.Bytes.new()
+    let got: Vec<str> = []
+    let at: u64 = 0
+    while at < whole.len() {
+        let end = std.num.min(at + seed % 9 + 1, whole.len())
+        text.push_bytes(whole.view_of()[at..end])
+        while next_event(mut e, mut text) is .Some(data) { got.push(data) }
+        at = end
+    }
+    assert std.text.join(got, "|") == "a\nb|é|c"
+}

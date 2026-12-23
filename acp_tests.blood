@@ -126,3 +126,33 @@ test "a protocol version that is no version is refused" {
     assert a.next().is_none()
     assert sent(mut a)?.contains("\"supported\":[1,2]")
 }
+
+priv fn opened(mut c: acp.Client) -> str {
+    try { c.new_session(acp.NewSessionRequest { cwd: acp.AbsolutePath.new("/") })?.session_id.value.clone() } catch {
+        acp.CallError.Closed => "closed"
+        acp.CallError.Refused(e) => e.message.clone()
+        acp.CallError.Malformed(why) => why.clone()
+        std.sys.IoError { path, .. } => path.clone()
+    }
+}
+
+test "a client over a pipe" {
+    let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let output: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move output)
+    let _ = input.send(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"sess").view_of().to_vec())
+    let _ = input.send(std.bytes.of_str("ionId\":\"a\"}}\n").view_of().to_vec())
+    input.close()
+    let c = acp.Client.over(acp.Pipe { input: move input, output: output.sink(), waker: .None })
+    let first = opened(mut c)
+    let second = opened(mut c)
+    provide { std.sys.Host } { c.close() }
+    assert first == "a" && second == "closed"
+    assert output.len() == 2
+}
+
+test "a message with line breaks is one message" {
+    let p = acp.Peer.new()
+    p.feed_message("{\n\"jsonrpc\": \"2.0\",\r\n\"method\": \"a\\nb\"\n}")
+    assert p.next() is .Some(.Notification(n)) && n.method == "a\nb"
+}

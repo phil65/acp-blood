@@ -58,6 +58,9 @@ pub fn Agent.update(mut a: Agent, session: SessionId, move update: SessionUpdate
 /// asking again on every event does not push it back.
 pub fn Agent.wake_after(mut a: Agent, ns: u64) { a.wake = .Some(std.num.min(ns, a.wake ?? ns)) }
 
+/// The wake asked for since the last call.
+pub fn Agent.take_wake(mut a: Agent) -> Option<u64> { std.mem.replace(mut a.wake, .None) }
+
 /// The error for a session this agent does not have, or no longer has open.
 pub fn session_not_found(id: SessionId) -> jsonrpc.RpcError {
     jsonrpc.RpcError.with_data(ErrorCode.RESOURCE_NOT_FOUND, "session not found: ${id.value}", SessionNotFoundErrorData { session_id: id.clone() })
@@ -135,8 +138,7 @@ pub fn serve<S>(mut state: S, versions: [u16], on: (mut S, move AgentEvent, mut 
             }
             a.flush()?
             let now = std.sys.Clock.now()
-            if a.wake is .Some(ns) { due = .Some(std.num.min(now + ns, due ?? std.u64.MAX)) }
-            a.wake = .None
+            if a.take_wake() is .Some(ns) { due = .Some(std.num.min(now + ns, due ?? std.u64.MAX)) }
             if due is .Some(t) && t <= now {
                 due = .None
                 on(mut state, .Wake, mut a)

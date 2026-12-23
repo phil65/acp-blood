@@ -1,0 +1,11 @@
+namespace acp.net
+
+test "which session a message is about" {
+    let named: Option<str> = .Some("{\"sessionId\":\"a\"}")
+    assert session_of("session/prompt", named) == .Some("a")
+    assert session_of("session/list", .None).is_none()
+    assert session_of("session/list", .Some("{\"sessionId\":1}")).is_none()
+    assert session_of("session/list", .Some("[1]")).is_none()
+    assert session_of("$$/cancel_request", named).is_none()
+    assert session_of("proxy/successor", .Some("{\"sessionId\":\"a\",\"method\":\"$$/cancel_request\"}")).is_none()
+}
