@@ -4,7 +4,7 @@ ACP v1 and v2 in Blood. `blood guide` prints the language guide; `blood check` a
 
 | File | Holds |
 |---|---|
-| `schema*.blood`, `methods*.blood`, `roundtrip.blood` | **generated** by `tools/generate.py`; never edit. v2 is `acp`, v1 is `acp.v1` |
+| `schema*.blood`, `methods*.blood`, `examples/roundtrip.blood` | **generated** by `tools/generate.py`; never edit. v2 is `acp`, v1 is `acp.v1` |
 | `wire.blood` | helpers of the generated codecs: lenient fields, unions, unknown members |
 | `versions.blood`, `v1.blood` | version negotiation, and what `initialize` for a newer version means |
 | `peer.blood` | framing and JSON-RPC, without I/O |

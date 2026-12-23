@@ -4,6 +4,20 @@ The [Agent Client Protocol](https://agentclientprotocol.com) for [Blood](https:/
 types, JSON codecs, clients, agents and proxies, in v1 and v2, over stdio, HTTP and WebSocket. An
 experiment, written against Blood 0.0.19; both Blood and ACP v2 still change.
 
+## Install
+
+In your `package.blood`, with the grants that Blood wants for what the library itself uses:
+
+```blood
+deps: [Dep { name: "acp", source: .Git { url: "https://github.com/phil65/acp-blood", branch: "main" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+grants: [
+    Grant { via: ["acp", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["acp", "http", "schedule"], caps: [.Clock] }
+    Grant { via: ["acp", "tls"], caps: [.Fs] }
+    Grant { via: ["acp", "tls.io"], caps: [.Fs, .Net] }
+]
+```
+
 ## An agent
 
 `acp.serve` calls your handler with typed events. Everything the handler queues is written after it returns.

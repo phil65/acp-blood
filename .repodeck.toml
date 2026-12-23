@@ -45,7 +45,7 @@ type = "github-release"
 repo = "anomalyco/blood"
 prefix = "v"
 include_prereleases = true
-pin_regex = { file = "package.blood", pattern = 'toolchain: "([^"]+)"' }
+pin_regex = { file = "workspace.blood", pattern = 'toolchain: "([^"]+)"' }
 notes = "No compatibility before 1.0: read the release's UPGRADE.md."
 
 [[tasks]]
@@ -70,4 +70,4 @@ id = "sync-blood"
 name = "Move to the latest Blood release"
 kind = "sync"
 watch = "Blood"
-prompt = "Set the toolchain in package.blood to the latest Blood release, apply its UPGRADE.md, run `blood pkg lock` and tools/check.sh."
+prompt = "Set the toolchain in workspace.blood to the latest Blood release, apply its UPGRADE.md, run `blood pkg lock` and tools/check.sh."

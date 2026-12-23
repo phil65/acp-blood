@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCE = (ROOT / "roundtrip.blood").read_text()
+SOURCE = (ROOT / "examples/roundtrip.blood").read_text()
 DEFS: dict = {}
 PATCH: set[str] = set()
 TEXT = ["", "x", "héllo", 'quote " \\ \n', "日本", "_vendor/x", "a" * 40, "\u2028🙂"]

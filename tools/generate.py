@@ -1,5 +1,5 @@
 """Generate, from the ACP schemas, `schema.blood` (types + codecs) and `methods.blood` (typed
-calls) for v2, `schema_v1.blood` and `methods_v1.blood` for v1, and `roundtrip.blood` (codec check).
+calls) for v2, `schema_v1.blood` and `methods_v1.blood` for v1, and `examples/roundtrip.blood` (codec check).
 
     python3 -I tools/generate.py [--check]
     python3 -I tools/generate.py --fetch COMMIT    # another commit of the upstream schema first
@@ -553,7 +553,7 @@ def roundtrip() -> str:
 
 
 def main() -> int:
-    files = {"roundtrip.blood": roundtrip()}
+    files = {"examples/roundtrip.blood": roundtrip()}
     for version, end in ((1, "_v1"), (2, "")):
         load(version)
         files |= {f"schema{end}.blood": schema(), f"methods{end}.blood": methods()}
