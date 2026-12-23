@@ -36,3 +36,7 @@ build/ask "hello there" build/echo-agent
 - HTTP and WebSocket transports, and the proxy methods (their types exist)
 - ACP v1
 - The agent's stderr is discarded
+
+## License
+
+MIT
