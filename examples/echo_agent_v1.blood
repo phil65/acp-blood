@@ -1,0 +1,193 @@
+/// The echo agent for clients that speak ACP acp.v1. There a prompt is answered when its turn is over,
+/// and updates are chunks only.
+namespace acp.echo
+
+struct OldTurn { prompt: jsonrpc.Id, words: Vec<str>, at: u64 = 0, forever: bool = false, asked: Option<jsonrpc.Id> = .None }
+
+struct OldSession {
+    id: acp.v1.SessionId
+    cwd: str
+    title: Option<str> = .None
+    open: bool = true
+    history: Vec<acp.v1.SessionUpdate> = Vec.new()
+    turn: Option<OldTurn> = .None
+}
+
+struct OldState { count: u64 = 0, sessions: Vec<OldSession> = Vec.new() }
+
+fn OldState.find(s: OldState, id: acp.v1.SessionId) -> u64 fails { jsonrpc.RpcError } {
+    for i in 0..s.sessions.len() { if s.sessions[i].id == id { return i } }
+    fail acp.v1.session_not_found(id)
+}
+
+priv fn absolute_path(p: str) fails { jsonrpc.RpcError } {
+    if !p.starts_with("/") { fail invalid("the path must be absolute: $p") }
+}
+
+priv fn stdio_only(servers: [acp.v1.McpServer]) fails { jsonrpc.RpcError } {
+    for m in servers {
+        match m {
+            .Stdio(x) => absolute_path(x.command)?
+            _ => fail invalid("this agent takes only stdio MCP servers")
+        }
+    }
+}
+
+priv fn chunk(text: str) -> acp.v1.ContentChunk { acp.v1.ContentChunk { content: .Text(acp.v1.TextContent { text: text.clone() }) } }
+
+priv fn say(mut a: acp.Agent, session: acp.v1.SessionId, u: acp.v1.SessionUpdate) {
+    acp.v1.session(mut a, acp.v1.SessionNotification { session_id: session.clone(), update: u.clone() })
+}
+
+/// Opens a session again and gives its place.
+fn OldState.reopen(mut s: OldState, id: acp.v1.SessionId, cwd: str, servers: [acp.v1.McpServer]) -> u64 fails { jsonrpc.RpcError } {
+    absolute_path(cwd)?
+    stdio_only(servers)?
+    let i = s.find(id)?
+    s.sessions[i].open = true
+    i
+}
+
+fn OldState.request(mut s: OldState, id: jsonrpc.Id, call: acp.v1.AgentCall, mut a: acp.Agent) fails { jsonrpc.RpcError } {
+    match call {
+        .Initialize(_) => {
+            a.reply(id, acp.v1.InitializeResponse {
+                protocol_version: acp.v1.ProtocolVersion { value: 1 }
+                agent_info: .Some(acp.v1.Implementation { name: "blood-echo-agent", version: "0.1.0" })
+                agent_capabilities: .Some(acp.v1.AgentCapabilities {
+                    load_session: .Some(true)
+                    session_capabilities: acp.v1.SessionCapabilities {
+                        list: .Some(acp.v1.SessionListCapabilities {})
+                        resume: .Some(acp.v1.SessionResumeCapabilities {})
+                        close: .Some(acp.v1.SessionCloseCapabilities {})
+                        delete: .Some(acp.v1.SessionDeleteCapabilities {})
+                        title: .Some(acp.v1.SessionTitleCapabilities {})
+                    }
+                })
+            })
+        }
+        .New(r) => {
+            absolute_path(r.cwd)?
+            stdio_only(r.mcp_servers)?
+            s.count += 1
+            let sid = acp.v1.SessionId.new("session-${s.count}")
+            s.sessions.push(OldSession { id: sid.clone(), cwd: r.cwd.clone() })
+            a.reply(id, acp.v1.NewSessionResponse { session_id: sid })
+        }
+        .Load(r) => {
+            let i = s.reopen(r.session_id, r.cwd, r.mcp_servers)?
+            for u in s.sessions[i].history { say(mut a, r.session_id, u) }
+            a.reply(id, acp.v1.LoadSessionResponse {})
+        }
+        .Resume(r) => {
+            let _ = s.reopen(r.session_id, r.cwd, r.mcp_servers)?
+            a.reply(id, acp.v1.ResumeSessionResponse {})
+        }
+        .List(r) => {
+            if r.cursor.is_some() { fail invalid("unknown cursor") }
+            let rows: Vec<acp.v1.SessionInfo> = Vec.new()
+            for x in s.sessions {
+                if r.cwd is .Some(c) && c != x.cwd { continue }
+                rows.push(acp.v1.SessionInfo { session_id: x.id.clone(), cwd: x.cwd.clone(), title: x.title.clone() })
+            }
+            a.reply(id, acp.v1.ListSessionsResponse { sessions: rows })
+        }
+        .Close(r) => {
+            if (try s.find(r.session_id)).ok() is .Some(i) {
+                s.cancel(i, mut a)
+                s.sessions[i].open = false
+            }
+            a.reply(id, acp.v1.CloseSessionResponse {})
+        }
+        .Delete(r) => {
+            if (try s.find(r.session_id)).ok() is .Some(i) {
+                s.cancel(i, mut a)
+                let _ = try s.sessions.remove(i)
+            }
+            a.reply(id, acp.v1.DeleteSessionResponse {})
+        }
+        .SetTitle(r) => {
+            let i = s.find(r.session_id)?
+            if r.title.trim().len() == 0 { fail invalid("the title is empty") }
+            s.sessions[i].title = .Some(r.title.clone())
+            say(mut a, r.session_id, .SessionInfoUpdate(acp.v1.SessionInfoUpdate { title: .Set(r.title.clone()) }))
+            a.reply(id, acp.v1.SetSessionTitleResponse { title: r.title.clone() })
+        }
+        .Prompt(r) => s.prompt(id, r, mut a)?
+        .Ext { method, .. } => fail jsonrpc.RpcError.method_not_found_name(method)
+        _ => fail jsonrpc.RpcError.method_not_found()
+    }
+}
+
+fn OldState.prompt(mut s: OldState, id: jsonrpc.Id, r: acp.v1.PromptRequest, mut a: acp.Agent) fails { jsonrpc.RpcError } {
+    let i = s.find(r.session_id)?
+    if !s.sessions[i].open { fail acp.v1.session_not_found(r.session_id) }
+    if s.sessions[i].turn.is_some() { fail jsonrpc.RpcError.invalid_request_msg("this session is still answering a prompt") }
+    let said = ""
+    for b in r.prompt {
+        match b {
+            .Text(t) => said.push(t.text)
+            .ResourceLink(l) => said.push(l.uri)
+            _ => fail invalid("this agent reads only text and resource links")
+        }
+    }
+    for b in r.prompt { s.sessions[i].history.push(.UserMessageChunk(acp.v1.ContentChunk { content: b.clone() })) }
+    let turn = OldTurn { prompt: id.clone(), words: said.split(" "), forever: said == "wait" }
+    if said == "ask" {
+        turn.asked = .Some(acp.v1.request_permission(mut a, acp.v1.RequestPermissionRequest {
+            session_id: r.session_id.clone()
+            tool_call: acp.v1.ToolCallUpdate { tool_call_id: acp.v1.ToolCallId.new("answer"), title: .Some("May I answer?") }
+            options: [
+                acp.v1.PermissionOption { option_id: acp.v1.PermissionOptionId.new("yes"), name: "Yes", kind: .AllowOnce }
+                acp.v1.PermissionOption { option_id: acp.v1.PermissionOptionId.new("no"), name: "No", kind: .RejectOnce }
+            ]
+        }))
+    }
+    s.sessions[i].turn = .Some(turn)
+}
+
+fn OldState.cancel(mut s: OldState, i: u64, mut a: acp.Agent) {
+    if s.sessions[i].turn is .Some(t) {
+        if t.asked is .Some(q) { a.cancel_request(acp.CancelRequestNotification { request_id: q.clone() }) }
+        a.reply(t.prompt, acp.v1.PromptResponse { stop_reason: .Cancelled })
+    }
+    s.sessions[i].turn = .None
+}
+
+fn OldState.step(mut s: OldState, mut a: acp.Agent) {
+    for i in 0..s.sessions.len() {
+        let .Some(t) = s.sessions[i].turn.clone() else { continue }
+        if t.forever || t.asked.is_some() { continue }
+        let session = s.sessions[i].id.clone()
+        if t.at < t.words.len() {
+            let word: str = if t.at == 0 { t.words[0].clone() } else { " ${t.words[t.at]}" }
+            say(mut a, session, .AgentMessageChunk(chunk(word)))
+            t.at += 1
+            s.sessions[i].turn = .Some(t)
+        } else {
+            s.sessions[i].history.push(.AgentMessageChunk(chunk(std.text.join(t.words, " "))))
+            s.sessions[i].turn = .None
+            a.reply(t.prompt, acp.v1.PromptResponse { stop_reason: .EndTurn })
+        }
+    }
+}
+
+fn OldState.answered(mut s: OldState, r: jsonrpc.Response) {
+    let yes: bool = try {
+        let got = r.decode_result<acp.v1.RequestPermissionResponse>()?
+        got.outcome is .Selected(o) && o.option_id.value == "yes"
+    } catch { jsonrpc.Error { .. } => false }
+    for i in 0..s.sessions.len() {
+        let .Some(t) = s.sessions[i].turn.clone() else { continue }
+        if t.asked == .Some(r.id.clone()) {
+            t.asked = .None
+            t.words = [if yes { "allowed" } else { "refused" }]
+            s.sessions[i].turn = .Some(t)
+        }
+    }
+}
+
+fn OldState.waits(s: OldState) -> bool {
+    for x in s.sessions { if x.turn is .Some(t) && !t.forever && t.asked.is_none() { return true } }
+    false
+}

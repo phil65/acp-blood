@@ -1,0 +1,8 @@
+/// ACP v1: `schema_v1.blood` has its types and `methods_v1.blood` its calls, as functions that take
+/// the same `acp.Client` and `acp.Agent` as v2.
+namespace acp.v1
+
+/// The error for a session this agent does not have, or no longer has open.
+pub fn session_not_found(id: SessionId) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.with_data(ErrorCode.RESOURCE_NOT_FOUND, "session not found: ${id.value}", acp.SessionNotFoundErrorData { session_id: acp.SessionId.new(id.value) })
+}

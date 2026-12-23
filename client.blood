@@ -1,12 +1,14 @@
 /// The client's side: starts an agent as a child process and talks to it over its stdio.
 namespace acp
 
-/// What an agent sent.
+/// What an agent sent. An agent that chose v1 gives `V1Call` and `V1Note` where v2 gives `Call` and `Note`.
 @derive(std.Eq)
 pub enum ClientEvent {
     /// A request; answer it with [[Client.reply]] or [[Client.reject]].
     Call { id: jsonrpc.Id, call: ClientCall }
     Note(ClientNote)
+    V1Call { id: jsonrpc.Id, call: acp.v1.ClientCall }
+    V1Note(acp.v1.ClientNote)
     /// The answer to a [[Client.send]].
     Reply(jsonrpc.Response)
     /// A notification that could not be read, and why.
@@ -30,13 +32,17 @@ pub struct Client {
     /// Events that arrived while a call waited for its answer, oldest first.
     priv waiting: Vec<ClientEvent>
     priv open: bool
+    /// The version the agent chose in its last answer to `initialize`; v2 until then.
+    pub version: u16
+    /// The `initialize` it has not answered yet.
+    priv asked: Option<jsonrpc.Id>
 }
 
 /// Starts `program`. Its stderr is discarded.
 pub fn Client.open(cmd: std.sys.Command) -> Client needs { std.sys.Process } fails { std.sys.IoError } {
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Null
-    Client { child: std.sys.spawn_io(cmd, options)?, peer: Peer.new(), waiting: Vec.new(), open: true }
+    Client { child: std.sys.spawn_io(cmd, options)?, peer: Peer.new(), waiting: Vec.new(), open: true, version: VERSION, asked: .None }
 }
 
 /// Closes the agent's stdin, which asks it to exit, and stops it if it has not after two seconds.
@@ -68,6 +74,7 @@ pub fn Client.next(mut c: Client, timeout_ns: u64) -> Option<ClientEvent> needs 
 /// Sends a request without waiting; its answer arrives as [[ClientEvent.Reply]] with this ID.
 pub fn Client.send<P: std.Json>(mut c: Client, method: str, params: P) -> jsonrpc.Id fails { std.sys.IoError } {
     let id = c.peer.request(method, params)
+    if method == "initialize" { c.asked = .Some(id.clone()) }
     c.flush()?
     id
 }
@@ -127,23 +134,39 @@ priv fn Client.take(mut c: Client) -> Option<ClientEvent> {
     while c.peer.next() is .Some(m) {
         match m {
             .Request(r) => {
-                let call: Result<ClientCall, jsonrpc.RpcError> = try ClientCall.decode(r.method, r.params)
-                match move call {
-                    .Ok(x) => return .Some(.Call { id: r.id.clone(), call: move x })
+                let event: Result<ClientEvent, jsonrpc.RpcError> = try c.called(r)
+                match move event {
+                    .Ok(e) => return .Some(move e)
                     .Err(e) => c.peer.reject(r.id, e)
                 }
             }
             .Notification(n) => {
-                let note: Result<ClientNote, jsonrpc.RpcError> = try ClientNote.decode(n.method, n.params)
-                match move note {
-                    .Ok(x) => return .Some(.Note(move x))
+                let event: Result<ClientEvent, jsonrpc.RpcError> = try c.noted(n)
+                match move event {
+                    .Ok(e) => return .Some(move e)
                     .Err(e) => return .Some(.Invalid { method: n.method.clone(), problem: e.message.clone() })
                 }
             }
-            .Response(r) => return .Some(.Reply(r.clone()))
+            .Response(r) => {
+                if c.asked == .Some(r.id.clone()) {
+                    c.asked = .None
+                    if r.outcome is .Result { raw } && version_of(raw) is .Some(v) { c.version = v.value }
+                }
+                return .Some(.Reply(r.clone()))
+            }
         }
     }
     .None
+}
+
+priv fn Client.called(c: Client, r: jsonrpc.Request) -> ClientEvent fails { jsonrpc.RpcError } {
+    if c.version == 1 { .V1Call { id: r.id.clone(), call: acp.v1.ClientCall.decode(r.method, r.params)? } } else {
+        .Call { id: r.id.clone(), call: ClientCall.decode(r.method, r.params)? }
+    }
+}
+
+priv fn Client.noted(c: Client, n: jsonrpc.Notification) -> ClientEvent fails { jsonrpc.RpcError } {
+    if c.version == 1 { .V1Note(acp.v1.ClientNote.decode(n.method, n.params)?) } else { .Note(ClientNote.decode(n.method, n.params)?) }
 }
 
 /// Reads once. `false` when nothing came in time.

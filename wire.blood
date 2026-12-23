@@ -109,3 +109,23 @@ pub fn unknown_fields(mut out: [u8], mut at: u64, mut first: bool, u: Unknown) {
         for i in 0..keys.len() { field(mut out, mut at, mut first, keys[i], values[i]) }
     }
 }
+
+/// The field `key` of an object, or `.None` when it is missing, `null` or malformed.
+pub fn at<T: std.Json>(raw: str, key: str) -> Option<T> { member(raw, key) }
+
+/// [[at]] for bytes.
+pub fn member<T: std.Json>(raw: [u8], key: str) -> Option<T> {
+    try {
+        if std.json.Cursor.new(raw).get_field(key)? is .Some(v) { opt<T>(v.raw()?) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// The parameters of a message, or the error to answer a request with.
+pub fn params<T: std.Json>(raw: str) -> T fails { jsonrpc.RpcError } {
+    try { std.json.decode<T>(raw)? } catch {
+        std.json.Bad { field, expected, .. } => {
+            let place: str = if field is .Some(f) { "`$f`" } else { "params" }
+            fail jsonrpc.RpcError.invalid_params("invalid params: $place should be $expected")
+        }
+    }
+}

@@ -1,6 +1,8 @@
-/// A small ACP v2 agent that repeats what it is told. It keeps its sessions in memory.
+/// A small ACP agent that repeats what it is told, in v2 here and in v1 in `echo_agent_v1.blood`. It keeps its sessions in memory.
 ///
 ///     blood build acp.echo.main -o build/echo-agent
+///
+/// With `--v1` it knows only v1.
 ///
 /// Prompts it treats specially: `wait` runs until it is cancelled, and `ask` asks for permission.
 namespace acp.echo
@@ -24,7 +26,7 @@ priv struct Session {
     used: u64 = 0
 }
 
-priv struct State { count: u64 = 0, sessions: Vec<Session> = Vec.new() }
+priv struct State { count: u64 = 0, sessions: Vec<Session> = Vec.new(), old: OldState = OldState {} }
 
 priv fn State.fresh(mut s: State, kind: str) -> str { s.count += 1; "$kind-${s.count}" }
 
@@ -225,9 +227,12 @@ priv fn State.on(mut s: State, event: acp.AgentEvent, mut a: acp.Agent) {
     match event {
         .Call { id, call } => try { s.call(id, call, mut a)? } catch { e => a.reject(id, e) }
         .Note(n) => if n is .Cancel(c) && (try s.find(c.session_id)).ok() is .Some(i) { s.cancel(i, mut a) }
-        .Reply(r) => s.answered(r)
-        .Wake => s.step(mut a)
+        .V1Call { id, call } => try { s.old.request(id, call, mut a)? } catch { e => a.reject(id, e) }
+        .V1Note(n) => if n is .Cancel(c) && (try s.old.find(c.session_id)).ok() is .Some(i) { s.old.cancel(i, mut a) }
+        .Reply(r) => if a.version == 1 { s.old.answered(r) } else { s.answered(r) }
+        .Wake => if a.version == 1 { s.old.step(mut a) } else { s.step(mut a) }
     }
+    if s.old.waits() { a.wake_after(WORD_NS) }
     for x in s.sessions {
         for t in x.turns { if !t.forever && t.asked.is_none() { a.wake_after(WORD_NS) } }
     }
@@ -236,6 +241,8 @@ priv fn State.on(mut s: State, event: acp.AgentEvent, mut a: acp.Agent) {
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let state = State {}
-        acp.serve(mut state) { mut s, move e, mut a => s.on(e, mut a) }?
+        let versions: Vec<u16> = [1, 2]
+        if std.os.args().len() > 0 && std.os.args()[0] == "--v1" { versions = [1] }
+        acp.serve(mut state, versions) { mut s, move e, mut a => s.on(e, mut a) }?
     }
 }

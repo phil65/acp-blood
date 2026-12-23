@@ -1,12 +1,15 @@
 /// The agent's side: [[serve]] turns stdin into typed events and writes what the handler queues.
 namespace acp
 
-/// What an agent's handler is called with.
+/// What an agent's handler is called with. A connection that chose v1 gives `V1Call` and `V1Note`
+/// where v2 gives `Call` and `Note`.
 @derive(std.Eq)
 pub enum AgentEvent {
     /// A request; answer it with [[Agent.reply]] or [[Agent.reject]], now or later.
     Call { id: jsonrpc.Id, call: AgentCall }
     Note(AgentNote)
+    V1Call { id: jsonrpc.Id, call: acp.v1.AgentCall }
+    V1Note(acp.v1.AgentNote)
     /// The client's answer to a request made with an `Agent` method.
     Reply(jsonrpc.Response)
     /// The time set with [[Agent.wake_after]] has passed.
@@ -18,19 +21,27 @@ pub struct Agent {
     pub peer: Peer
     /// How soon the handler wants to be woken, until [[serve]] has read it.
     priv wake: Option<u64>
-    /// The `initialize` the handler has not answered yet.
-    priv asked: Option<jsonrpc.Id>
+    /// The protocol versions the handler speaks.
+    priv versions: Vec<u16>
+    /// The version of this connection, 0 before `initialize` has succeeded.
+    pub version: u16
+    /// The `initialize` the handler has not answered yet, and the version chosen for it.
+    priv asked: Option<(jsonrpc.Id, u16)>
     /// An `initialize` has succeeded.
     priv ready: bool
     /// Another request has followed it, so it cannot be repeated.
     priv settled: bool
 }
 
-pub fn Agent.new() -> Agent { Agent { peer: Peer.new(), wake: .None, asked: .None, ready: false, settled: false } }
+/// An agent that speaks `versions`, such as `[1, 2]`.
+pub fn Agent.new(versions: [u16]) -> Agent {
+    Agent { peer: Peer.new(), wake: .None, versions: versions.to_vec(), version: 0, asked: .None, ready: false, settled: false }
+}
 
 pub fn Agent.reply<T: std.Json>(mut a: Agent, id: jsonrpc.Id, result: T) {
-    if a.asked is .Some(i) && i == id {
+    if a.asked is .Some(i) && i.0 == id {
         a.ready = true
+        a.version = i.1
         a.asked = .None
     }
     a.peer.respond(id, result)
@@ -54,22 +65,22 @@ pub fn session_not_found(id: SessionId) -> jsonrpc.RpcError {
 
 /// The next event in what has been fed to `a.peer`. Requests with unknown methods or invalid
 /// parameters are answered here, and so are those that break the rules for `initialize`: it comes
-/// first, only once, and asks for a protocol version this library speaks.
+/// first, and asks for a protocol version the agent speaks or a newer one.
 pub fn Agent.next(mut a: Agent) -> Option<AgentEvent> {
     while a.peer.next() is .Some(m) {
         match m {
             .Request(r) => {
-                let call: Result<AgentCall, jsonrpc.RpcError> = try a.admit(r)
-                match move call {
-                    .Ok(c) => return .Some(.Call { id: r.id.clone(), call: move c })
+                let event: Result<AgentEvent, jsonrpc.RpcError> = try a.admit(r)
+                match move event {
+                    .Ok(e) => return .Some(move e)
                     .Err(e) => a.reject(r.id, e)
                 }
             }
             .Notification(n) => {
                 // A notification has no answer, so a broken or early one is dropped.
                 if !a.ready { continue }
-                let note: Result<AgentNote, jsonrpc.RpcError> = try AgentNote.decode(n.method, n.params)
-                if move note is .Ok(x) { return .Some(.Note(move x)) }
+                let event: Result<AgentEvent, jsonrpc.RpcError> = try a.note(n)
+                if move event is .Ok(e) { return .Some(move e) }
             }
             .Response(r) => return .Some(.Reply(r.clone()))
         }
@@ -77,39 +88,37 @@ pub fn Agent.next(mut a: Agent) -> Option<AgentEvent> {
     .None
 }
 
-priv fn Agent.admit(mut a: Agent, r: jsonrpc.Request) -> AgentCall fails { jsonrpc.RpcError } {
+priv fn Agent.admit(mut a: Agent, r: jsonrpc.Request) -> AgentEvent fails { jsonrpc.RpcError } {
     if r.method == "initialize" {
-        if a.settled { fail jsonrpc.RpcError.invalid_request_msg("already initialized") }
+        // v1 has one `initialize` per connection; v2 allows more, until another request.
+        if a.settled || (a.ready && a.version == 1) { fail jsonrpc.RpcError.invalid_request_msg("already initialized") }
+        let raw: str = r.params ?? "{}"
         // Read on its own: another version may have other required fields.
-        let asked: Option<ProtocolVersion> = asked_version(r.params ?? "{}")
-        if asked is .Some(v) && v.value < VERSION { fail unsupported(v) }
-        let call: Result<AgentCall, jsonrpc.RpcError> = try AgentCall.decode(r.method, r.params)
-        // A later version may be one this library cannot read.
-        if call.is_err() && asked is .Some(v) && v.value > VERSION { fail unsupported(v) }
-        let c = (move call)?
-        a.asked = .Some(r.id.clone())
-        return c
+        let .Some(asked) = version_of(raw) else { fail jsonrpc.RpcError.invalid_params("invalid params: `protocolVersion` should be an integer up to 65535") }
+        let version = choose(a.versions, asked)?
+        let event: AgentEvent = if version == 1 {
+            .V1Call { id: r.id.clone(), call: .Initialize(if asked.value > 1 { newer_as_v1(raw) } else { acp.wire.params<acp.v1.InitializeRequest>(raw)? }) }
+        } else {
+            .Call { id: r.id.clone(), call: .Initialize(if asked.value > 2 { newer_as_v2(raw) } else { acp.wire.params<InitializeRequest>(raw)? }) }
+        }
+        a.asked = .Some((r.id.clone(), version))
+        return move event
     }
     if !a.ready { fail jsonrpc.RpcError.invalid_request_msg("initialize first") }
     a.settled = true
-    AgentCall.decode(r.method, r.params)?
+    if a.version == 1 { .V1Call { id: r.id.clone(), call: acp.v1.AgentCall.decode(r.method, r.params)? } } else {
+        .Call { id: r.id.clone(), call: AgentCall.decode(r.method, r.params)? }
+    }
 }
 
-priv fn unsupported(v: ProtocolVersion) -> jsonrpc.RpcError {
-    jsonrpc.RpcError.with_data(ErrorCode.UNSUPPORTED_PROTOCOL_VERSION, "unsupported protocol version ${v.value}",
-        UnsupportedProtocolVersionErrorData { requested: v, supported: [ProtocolVersion { value: VERSION }] })
+priv fn Agent.note(a: Agent, n: jsonrpc.Notification) -> AgentEvent fails { jsonrpc.RpcError } {
+    if a.version == 1 { .V1Note(acp.v1.AgentNote.decode(n.method, n.params)?) } else { .Note(AgentNote.decode(n.method, n.params)?) }
 }
 
-priv fn asked_version(params: str) -> Option<ProtocolVersion> {
-    try {
-        if std.json.Cursor.new(params).get_field("protocolVersion")? is .Some(v) { .Some(v.decode<ProtocolVersion>()?) } else { .None }
-    } catch { std.json.Bad { .. } => .None }
-}
-
-/// Runs an agent on stdin and stdout until the client closes stdin. All of it happens on the
+/// Runs an agent for the protocol `versions` on stdin and stdout until the client closes stdin. All of it happens on the
 /// calling thread; a second one only reads stdin, so that the client never waits for this agent while
 /// this agent waits for the client. If stdout breaks, this fails once stdin has closed as well.
-pub fn serve<S>(mut state: S, on: (mut S, move AgentEvent, mut Agent) -> ()) needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn serve<S>(mut state: S, versions: [u16], on: (mut S, move AgentEvent, mut Agent) -> ()) needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move input)
     scope {
@@ -117,7 +126,7 @@ pub fn serve<S>(mut state: S, on: (mut S, move AgentEvent, mut Agent) -> ()) nee
         defer joined(move reader)?
         // When the agent should wake, on the clock.
         let due: Option<u64> = .None
-        let a = Agent.new()
+        let a = Agent.new(versions)
         let open = true
         while open {
             while a.next() is .Some(e) {

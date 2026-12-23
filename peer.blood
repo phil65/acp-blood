@@ -2,9 +2,6 @@
 /// The stdio transport is one JSON-RPC message per line.
 namespace acp
 
-/// The protocol version these types describe.
-pub const VERSION: u16 = 2
-
 /// The longest accepted line, in bytes.
 const MAX_LINE: u64 = 268_435_456
 
@@ -144,13 +141,4 @@ priv fn Peer.body<T: std.Json>(mut p: Peer, key: str, method: str, params: T) {
     p.output.push_str(",\"params\":")
     p.output.push_str(std.json.encode(params))
     p.output.push_str("}\n")
-}
-
-priv fn params_of<T: std.Json>(raw: str) -> T fails { jsonrpc.RpcError } {
-    try { std.json.decode<T>(raw)? } catch {
-        std.json.Bad { field, expected, .. } => {
-            let place: str = if field is .Some(f) { "`$f`" } else { "params" }
-            fail jsonrpc.RpcError.invalid_params("invalid params: $place should be $expected")
-        }
-    }
 }

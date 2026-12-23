@@ -10,10 +10,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFS = json.loads((ROOT / "schema/v2/schema.unstable.json").read_text())["$defs"]
 SOURCE = (ROOT / "roundtrip.blood").read_text()
-NAMES = [n for n in DEFS if f'"{n}" => again' in SOURCE]
-PATCH = set((ROOT / "tools/patch_fields.txt").read_text().split())
+DEFS: dict = {}
+PATCH: set[str] = set()
 TEXT = ["", "x", "héllo", 'quote " \\ \n', "日本", "_vendor/x", "a" * 40, "\u2028🙂"]
 
 
@@ -25,6 +24,14 @@ class Soft:
 
 
 INTS = {"uint16": [0, 7, 65535], "uint32": [0, 2**32 - 1], "uint64": [0, 2**53 + 1, 2**64 - 1], "int32": [-32022, 0, 2**31 - 1]}
+
+
+def load(version: str) -> list[str]:
+    """Makes `version` the one values are made for, and gives the names of its types."""
+    global DEFS, PATCH  # noqa: PLW0603
+    DEFS = json.loads((ROOT / f"schema/{version}/schema.unstable.json").read_text())["$defs"]
+    PATCH = set((ROOT / f"tools/patch_fields_{version}.txt").read_text().split())
+    return [n for n in DEFS if f'"{version}.{n}" => again' in SOURCE]
 
 
 def merge(a: dict, b: object) -> dict:
@@ -101,7 +108,7 @@ def same(want: object, got: object) -> bool:
         return same(want.value, got) or (want.value is None and got == {})
     if isinstance(want, dict) and isinstance(got, dict):
         extra = got.keys() - want.keys()
-        return extra <= {"capabilities"} and all(got[k] == {} for k in extra) and all(same(v, got[k]) if k in got else isinstance(v, Soft) for k, v in want.items())
+        return extra <= {"capabilities", "sessionCapabilities", "auth", "properties"} and all(got[k] == {} for k in extra) and all(same(v, got[k]) if k in got else isinstance(v, Soft) for k, v in want.items())
     if isinstance(want, list) and isinstance(got, list):
         return len(want) == len(got) and all(map(same, want, got))
     return want == got and isinstance(want, bool) == isinstance(got, bool)
@@ -118,7 +125,7 @@ def dump(value: object, **options: bool) -> str:
 
 def main() -> int:
     r = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
-    cases = [(n, make(r, DEFS[n], n)) for n in NAMES for _ in range(40)]
+    cases = [(f"{v}.{n}", make(r, DEFS[n], n)) for v in ("v1", "v2") for n in load(v) for _ in range(40)]
     text = "".join(f"{n}\t{dump(v, ensure_ascii=r.random() < 0.5)}\n" for n, v in cases)
     run = subprocess.run([sys.argv[1]], input=text.encode(), capture_output=True, check=True)
     lines = run.stdout.decode().split("\n")[:-1]
@@ -129,7 +136,7 @@ def main() -> int:
             bad.setdefault(n, []).append(f"  in  {dump(want)[:500]}\n  out {line[:500]}")
     for n, rows in list(bad.items())[:12]:
         print(f"{n}: {len(rows)} of 40\n{rows[0]}")
-    print(f"{len(NAMES)} types, {len(cases)} values, {sum(map(len, bad.values()))} wrong in {len(bad)} types")
+    print(f"{len(cases) // 40} types, {len(cases)} values, {sum(map(len, bad.values()))} wrong in {len(bad)} types")
     return bool(bad)
 
 

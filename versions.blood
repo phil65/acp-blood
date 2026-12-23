@@ -1,0 +1,85 @@
+/// Which protocol version a connection speaks, and what `initialize` for another version means.
+namespace acp
+
+/// The newest protocol version of this library, the one the names in `acp` describe. The older one
+/// has its own types, in `acp.v1`.
+pub const VERSION: u16 = 2
+
+/// The answer to an `initialize`, in the version the agent chose.
+@derive(std.Eq)
+pub enum Negotiated {
+    V2(InitializeResponse)
+    V1(acp.v1.InitializeResponse)
+}
+
+/// Offers the agent v2 and accepts v1 as well. From then on [[Client.next]] gives the events of the
+/// chosen version, and only that version's calls work.
+///
+/// A v1 agent learns of no v1-only client capability this way (files, terminals), and v1 does not
+/// allow a second `initialize`. A client that offers those needs a new connection, on which
+/// `acp.v1.initialize` comes first.
+pub fn Client.negotiate(mut c: Client, params: InitializeRequest) -> Negotiated fails { CallError, std.sys.IoError } {
+    let result = c.call<InitializeRequest, std.json.Value>("initialize", params)?
+    let raw = std.json.encode(result)
+    if c.version != 1 && c.version != 2 { fail CallError.Malformed("the agent chose protocol version ${c.version}, which was not offered") }
+    try {
+        if c.version == 1 { .V1(std.json.decode<acp.v1.InitializeResponse>(raw)?) } else { .V2(std.json.decode<InitializeResponse>(raw)?) }
+    } catch { std.json.Bad { .. } => fail CallError.Malformed("the agent's initialize result is not one of v1 or v2: $raw") }
+}
+
+/// The `protocolVersion` of `initialize` parameters or of the result.
+priv fn version_of(raw: str) -> Option<ProtocolVersion> {
+    acp.wire.at<ProtocolVersion>(raw, "protocolVersion")
+}
+
+/// The newest of `versions` that is not newer than what was asked for.
+priv fn choose(versions: [u16], asked: ProtocolVersion) -> u16 fails { jsonrpc.RpcError } {
+    let best: u16 = 0
+    for v in versions { if v <= asked.value && v > best { best = v } }
+    if best > 0 { return best }
+    let supported: Vec<ProtocolVersion> = Vec.new()
+    for v in versions { supported.push(ProtocolVersion { value: v }) }
+    fail jsonrpc.RpcError.with_data(ErrorCode.UNSUPPORTED_PROTOCOL_VERSION, "unsupported protocol version ${asked.value}",
+        UnsupportedProtocolVersionErrorData { requested: asked, supported: move supported })
+}
+
+/// A request for a version after v2, with what v2 can read of it. Rejecting it for the rest would
+/// take away the choice of the older version.
+priv fn newer_as_v2(raw: str) -> InitializeRequest {
+    InitializeRequest {
+        protocol_version: ProtocolVersion { value: 2 }
+        info: acp.wire.at<Implementation>(raw, "info") ?? Implementation { name: "unknown", version: "unknown" }
+        capabilities: acp.wire.at<ClientCapabilities>(raw, "capabilities") ?? ClientCapabilities {}
+        meta: object_at(raw, "_meta")
+    }
+}
+
+/// A request for v2 or later as v1 has it. Only what both versions share is carried over, so files
+/// and terminals stay off.
+priv fn newer_as_v1(raw: str) -> acp.v1.InitializeRequest {
+    let caps: str = if object_at(raw, "capabilities") is .Some(c) { std.json.encode(c) } else { "{}" }
+    let auth: Option<acp.v1.AuthCapabilities> = .None
+    if object_at(caps, "auth") is .Some(a) {
+        let text = std.json.encode(a)
+        auth = .Some(acp.v1.AuthCapabilities { terminal: .Some(object_at(text, "terminal").is_some()), meta: object_at(text, "_meta") })
+    }
+    acp.v1.InitializeRequest {
+        protocol_version: acp.v1.ProtocolVersion { value: 1 }
+        client_info: acp.wire.at<acp.v1.Implementation>(raw, "info")
+        client_capabilities: .Some(acp.v1.ClientCapabilities {
+            auth: move auth
+            elicitation: acp.wire.at<acp.v1.ElicitationCapabilities>(caps, "elicitation")
+            session: .Some(acp.v1.ClientSessionCapabilities {
+                config_options: .Some(acp.v1.SessionConfigOptionsCapabilities { boolean: .Some(acp.v1.BooleanConfigOptionCapabilities {}) })
+            })
+            meta: object_at(caps, "_meta")
+        })
+        meta: object_at(raw, "_meta")
+    }
+}
+
+priv fn object_at(raw: str, key: str) -> Option<std.json.Value> {
+    let v = acp.wire.at<std.json.Value>(raw, key)
+    if v is .Some(x) && !(x is .Object { .. }) { return .None }
+    v
+}

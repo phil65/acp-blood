@@ -1,4 +1,4 @@
-/// Sends one prompt to an ACP v2 agent and prints what it says.
+/// Sends one prompt to an ACP agent, in v2 or v1, and prints what it says.
 ///
 ///     blood build acp.ask.main -o build/ask && build/ask "hello there" build/echo-agent
 ///
@@ -14,12 +14,13 @@ priv fn allow(r: acp.RequestPermissionRequest) -> acp.RequestPermissionResponse 
     acp.RequestPermissionResponse { outcome: .Cancelled(acp.CancelledPermissionOutcome {}) }
 }
 
-/// Runs one turn and gives the agent's text.
+/// Runs one turn in the version the agent chooses and gives its text.
 pub fn turn(mut c: acp.Client, cwd: str, prompt: str) -> str needs { std.sys.Clock } fails { acp.CallError, std.sys.IoError } {
-    let _ = c.initialize(acp.InitializeRequest {
+    let chosen = c.negotiate(acp.InitializeRequest {
         protocol_version: acp.ProtocolVersion { value: acp.VERSION }
         info: acp.Implementation { name: "blood-ask", version: "0.1.0" }
     })?
+    if chosen is .V1(_) { return old_turn(mut c, cwd, prompt)? }
     let session = c.new_session(acp.NewSessionRequest { cwd: acp.AbsolutePath.new(cwd) })?.session_id
     let _ = c.prompt(acp.PromptRequest { session_id: session.clone(), prompt: [.Text(acp.TextContent { text: prompt.clone() })] })?
     let said = ""
@@ -40,6 +41,31 @@ pub fn turn(mut c: acp.Client, cwd: str, prompt: str) -> str needs { std.sys.Clo
         }
     }
     fail acp.CallError.Closed
+}
+
+priv fn old_allow(r: acp.v1.RequestPermissionRequest) -> acp.v1.RequestPermissionResponse {
+    for o in r.options {
+        if o.kind is .AllowOnce {
+            return acp.v1.RequestPermissionResponse { outcome: .Selected(acp.v1.SelectedPermissionOutcome { option_id: o.option_id.clone() }) }
+        }
+    }
+    acp.v1.RequestPermissionResponse { outcome: .Cancelled }
+}
+
+/// [[turn]] in v1, where the answer to the prompt ends the turn.
+priv fn old_turn(mut c: acp.Client, cwd: str, prompt: str) -> str needs { std.sys.Clock } fails { acp.CallError, std.sys.IoError } {
+    let session = acp.v1.new_session(mut c, acp.v1.NewSessionRequest { cwd: cwd.clone(), mcp_servers: Vec.new() })?.session_id
+    let said = ""
+    let request = acp.v1.PromptRequest { session_id: session.clone(), prompt: [.Text(acp.v1.TextContent { text: prompt.clone() })] }
+    let _ = c.call_serving<acp.v1.PromptRequest, acp.v1.PromptResponse, std.sys.IoError>("session/prompt", request) { mut own, move e =>
+        match e {
+            .V1Call { id, call: .RequestPermission(r) } => own.reply(id, old_allow(r))?
+            .V1Call { id, .. } => own.reject(id, jsonrpc.RpcError.method_not_found())?
+            .V1Note(.Update(n)) => if n.session_id == session && n.update is .AgentMessageChunk(m) && m.content is .Text(t) { said.push(t.text) }
+            _ => {}
+        }
+    }?
+    said
 }
 
 pub fn main() -> u8 {

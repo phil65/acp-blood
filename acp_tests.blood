@@ -43,7 +43,7 @@ test "broken lines are answered, broken responses are not" {
 }
 
 test "initialize comes first, once, and in a known version" {
-    let a = acp.Agent.new()
+    let a = acp.Agent.new([2])
     a.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/list\"}\n")
     assert a.next().is_none()
     assert sent(mut a)?.contains("-32600")
@@ -79,7 +79,7 @@ test "an unknown union member survives" {
 }
 
 test "a refused initialize can be repeated, and nothing else is accepted before it succeeds" {
-    let a = acp.Agent.new()
+    let a = acp.Agent.new([2])
     a.peer.feed(HELLO)
     assert a.next() is .Some(.Call { .. })
     a.reject(jsonrpc.Id.int(1), jsonrpc.RpcError.internal_error("no"))
@@ -89,9 +89,40 @@ test "a refused initialize can be repeated, and nothing else is accepted before 
     assert sent(mut a)?.contains("initialize first")
 }
 
-test "a later version with other fields is a version mismatch" {
-    let a = acp.Agent.new()
-    a.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":3,\"who\":1}}\n")
+priv fn asks(version: u64, rest: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":$version$rest}}\n" }
+
+test "a later version gets the newest one the agent has, with what that can read" {
+    let a = acp.Agent.new([1, 2])
+    a.peer.feed(asks(9, ",\"info\":3,\"capabilities\":{\"auth\":{\"terminal\":{}},\"later\":1},\"_meta\":4"))
+    let e = a.next()
+    assert e is .Some(.Call { call: .Initialize(r), .. }) && r.info.name == "unknown" && r.protocol_version.value == 2 && r.meta.is_none()
+    assert e is .Some(.Call { call: .Initialize(r), .. }) && r.capabilities.auth is .Some(x) && x.terminal.is_some()
+}
+
+test "a v1 agent reads what v2 and v1 share" {
+    let a = acp.Agent.new([1])
+    a.peer.feed(asks(2, ",\"info\":{\"name\":\"n\",\"version\":\"1\"},\"capabilities\":{\"auth\":{\"terminal\":{}},\"elicitation\":{\"url\":{}},\"fs\":{\"readTextFile\":true},\"terminal\":true}"))
+    let e = a.next()
+    assert e is .Some(.V1Call { call: .Initialize(r), .. }) && r.client_info is .Some(i) && i.name == "n"
+    assert e is .Some(.V1Call { call: .Initialize(r), .. }) && r.client_capabilities is .Some(c) && c.fs.is_none() && c.terminal.is_none()
+    assert e is .Some(.V1Call { call: .Initialize(r), .. }) && r.client_capabilities is .Some(c) && c.auth is .Some(x) && x.terminal == .Some(true)
+    assert e is .Some(.V1Call { call: .Initialize(r), .. }) && r.client_capabilities is .Some(c) && c.elicitation is .Some(x) && x.url.is_some()
+    a.reply(jsonrpc.Id.int(1), true)
+    a.peer.feed(asks(1, ""))
     assert a.next().is_none()
-    assert sent(mut a)?.contains("\"data\":{\"requested\":3,\"supported\":[2]}")
+    assert sent(mut a)?.contains("already initialized")
+    a.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":\"s\",\"cwd\":\"/\",\"mcpServers\":[]}}\n")
+    assert a.next() is .Some(.V1Call { call: .Load(_), .. })
+}
+
+test "a protocol version that is no version is refused" {
+    let a = acp.Agent.new([1, 2])
+    for v in ["\"2\"", "-1", "65536", "null", "1.5"] {
+        a.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":$v}}\n")
+        assert a.next().is_none()
+        assert sent(mut a)?.contains("-32602")
+    }
+    a.peer.feed(asks(0, ""))
+    assert a.next().is_none()
+    assert sent(mut a)?.contains("\"supported\":[1,2]")
 }

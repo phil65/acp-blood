@@ -14,7 +14,11 @@ done
 for seed in 1 2 3 4 5 6; do python3 -I tools/roundtrip.py build/roundtrip $seed; done
 test "$(build/ask 'hello there' build/echo-agent)" = "hello there"
 test "$(build/ask ask build/echo-agent)" = allowed
+test "$(build/ask 'hello there' build/echo-agent --v1)" = "hello there"
+test "$(build/ask ask build/echo-agent --v1)" = allowed
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-$tck --protocol-version 2 --agent-cwd "$work" --timeout 5 --test-timeout 20 --cancel-prompt wait -- "$PWD/build/echo-agent"
+for v in 1 2; do
+    $tck --protocol-version $v --agent-cwd "$work" --timeout 5 --test-timeout 20 --cancel-prompt wait -- "$PWD/build/echo-agent"
+done
