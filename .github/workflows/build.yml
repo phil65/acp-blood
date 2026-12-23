@@ -11,5 +11,5 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.19
-      - uses: astral-sh/setup-uv@v8
+      - uses: astral-sh/setup-uv@v10.4.2
       - run: tools/check.sh
