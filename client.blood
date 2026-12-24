@@ -43,6 +43,10 @@ pub struct Client {
     pub peer: Peer
     /// Events that arrived while a call waited for its answer, oldest first.
     priv waiting: Vec<ClientEvent>
+    /// The calls that wait for their answer, the innermost last, and the answers that came during a
+    /// call further in.
+    priv calls: Vec<jsonrpc.Id>
+    priv answers: Vec<jsonrpc.Response>
     priv open: bool
     /// The version the agent chose in its last answer to `initialize`; v2 until then. A caller that
     /// asks for one version only, without [[Client.negotiate]], has to look whether it got it.
@@ -58,14 +62,14 @@ pub fn Client.open(cmd: std.sys.Command) -> Client needs { std.sys.Process } fai
     let started = std.sys.spawn_io(cmd, options)?
     let child: Vec<std.sys.IoChild> = Vec.new_linear()
     child.push_linear(move started)
-    Client { child, pipe: Vec.new_linear(), peer: Peer.new(), waiting: Vec.new(), open: true, version: VERSION, asked: .None }
+    Client { child, pipe: Vec.new_linear(), peer: Peer.new(), waiting: Vec.new(), calls: Vec.new(), answers: Vec.new(), open: true, version: VERSION, asked: .None }
 }
 
 /// A client for the agent behind `pipe`. Messages go in and out as lines, cut anywhere on the way in.
 pub fn Client.over(move pipe: Pipe) -> Client {
     let one: Vec<Pipe> = Vec.new_linear()
     one.push_linear(move pipe)
-    Client { child: Vec.new_linear(), pipe: one, peer: Peer.new(), waiting: Vec.new(), open: true, version: VERSION, asked: .None }
+    Client { child: Vec.new_linear(), pipe: one, peer: Peer.new(), waiting: Vec.new(), calls: Vec.new(), answers: Vec.new(), open: true, version: VERSION, asked: .None }
 }
 
 /// Closes the agent's stdin, which asks it to exit, and stops it if it has not after two seconds.
@@ -102,6 +106,7 @@ pub fn Client.next(mut c: Client, timeout_ns: u64) -> Option<ClientEvent> needs 
     let start = std.sys.Clock.now()
     loop {
         let found = c.take()
+        if found is .Some(e) && c.keep(e) { continue }
         c.flush()?
         if found.is_some() { return move found }
         let spent = std.sys.Clock.now() - start
@@ -130,6 +135,9 @@ pub fn Client.call_serving<P: std.Json, R: std.Json, E>(
     mut c: Client, method: str, params: P, on: (mut Client, move ClientEvent) -> () fails E,
 ) -> R fails { CallError, std.sys.IoError, E } {
     let id = c.send(method, params)?
+    let depth = c.calls.len()
+    c.calls.push(id.clone())
+    defer c.calls.truncate(depth)
     loop {
         while c.take() is .Some(e) {
             if e is .Reply(r) && (r.id == id || (r.id is .Null && r.outcome is .Error(_))) {
@@ -137,13 +145,29 @@ pub fn Client.call_serving<P: std.Json, R: std.Json, E>(
                 c.flush()?
                 return result_of<R>(r)?
             }
+            if c.keep(e) { continue }
             on(mut c, e.clone())?
+            // The handler may have made calls of its own, and this answer came before theirs.
+            for i in 0..c.answers.len() {
+                if c.answers[i].id != id { continue }
+                let r = c.answers.remove(i) ?? break
+                c.flush()?
+                return result_of<R>(r)?
+            }
         }
         c.flush()?
         if !c.open { fail CallError.Closed }
         let _ = c.read(std.u64.MAX)?
         continue
     }
+}
+
+/// Keeps the answer to a call that waits further out.
+priv fn Client.keep(mut c: Client, e: ClientEvent) -> bool {
+    let .Reply(r) = e else { return false }
+    if !c.calls.contains(r.id) { return false }
+    c.answers.push(r.clone())
+    true
 }
 
 priv fn result_of<R: std.Json>(r: jsonrpc.Response) -> R fails { CallError } {

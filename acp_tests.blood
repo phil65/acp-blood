@@ -151,6 +151,37 @@ test "a client over a pipe" {
     assert output.len() == 2
 }
 
+/// Makes a call whose handler makes another, or looks for more events, for the first update it gets. The
+/// answer to the outer call comes first.
+priv fn nested(inside: (mut acp.Client) -> str) -> str needs { std.sys.Clock, std.sys.Process } {
+    let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let output: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move output)
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}}}\n"
+    let _ = input.send(std.bytes.of_str("$note{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"n\":\"outer\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"inner\"}}\n$note").view_of().to_vec())
+    input.close()
+    let c = acp.Client.over(acp.Pipe { input: move input, output: output.sink(), waker: .None })
+    let seen: Vec<str> = []
+    let got: Option<std.Map<str, str>> = try c.call_serving<bool, std.Map<str, str>, std.sys.IoError>("x", true) { mut own, move _e => seen.push(inside(mut own).clone()) }
+    let r: str = if got is .Some(m) { m.get_cloned("n") ?? "?" } else { "no answer" }
+    let left: u64 = 0
+    while (c.next(0) ?? .None).is_some() { left += 1 }
+    c.close()
+    "${std.text.join(seen, ",")} $r $left"
+}
+
+test "a call in a handler leaves the outer one its answer" {
+    provide { std.sys.Host } {
+        assert nested({ mut c => opened(mut c) }) == "inner outer 1"
+        let looked = nested({ mut c =>
+            let n: u64 = 0
+            while (c.next(0) ?? .None).is_some() { n += 1 }
+            "$n"
+        })
+        assert looked == "2 outer 0"
+    }
+}
+
 test "a message with line breaks is one message" {
     let p = acp.Peer.new()
     p.feed_message("{\n\"jsonrpc\": \"2.0\",\r\n\"method\": \"a\\nb\"\n}")
