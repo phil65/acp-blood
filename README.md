@@ -34,7 +34,9 @@ pub fn main() fails { std.sys.IoError } {
 The list names the protocol versions the handler speaks. With `[1, 2]` the library picks one during
 `initialize`, and a v1 connection gives `V1Call` and `V1Note` with the types of `acp.v1`.
 
-`acp.server.serve` takes the same handler and serves it over HTTP and WebSocket.
+`acp.server.serve` takes the same handler and serves it over HTTP and WebSocket. Clients reach it as
+`localhost` or by IP address; put any other name into `Options.hosts`, and the origins of web pages that may
+connect into `Options.origins`.
 
 [`examples/echo_agent.blood`](examples/echo_agent.blood) is a whole agent with sessions, replay, cancellation
 and permission requests, for both versions and all transports.
