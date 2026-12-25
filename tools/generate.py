@@ -325,7 +325,7 @@ def tag_of(variants: list[dict]) -> str | None:
 def tagged(name: str, d: dict, variants: list[dict], base: list[str], owner: str = "") -> str:
     key = tag_of(variants)
     assert key
-    decl, put, read, null, unknown = "", "", "", "", ""
+    decl, put, read, null, unknown, needed = "", "", "", "", "", ""
     for v in variants:
         payload = ref({"allOf": v.get("allOf", [])}) or ref(v)
         mine = set(DEFS.get(payload or "", {}).get("properties", {}))
@@ -357,6 +357,11 @@ def tagged(name: str, d: dict, variants: list[dict], base: list[str], owner: str
                 unknown += f"        if !({' || '.join('tag == ' + q(o['properties'][key]['const']) for o in variants if key in o.get('properties', {}))}) && plain is .Some(v) {{ return .{variant}(v.clone()) }}\n"
             else:
                 assert props[key].get("type") == "string", f"{name}: {props}"
+                for k in v.get("required", []):  # the rest are read by the enclosing struct
+                    if k != key and k not in base:
+                        t, optional = base_type(props[k])
+                        assert not optional, f"{name}: optional {k}"
+                        needed += f"                let _: {t} = std.json.Cursor.new(raw).field({q(k)})?.decode()?\n"
             continue
         variant = pascal(const)
         decl += doc(v.get("description"), "    ")
@@ -386,7 +391,10 @@ def tagged(name: str, d: dict, variants: list[dict], base: list[str], owner: str
     body += f"        at = end\n        let .Some(tag) = move found else {{ {'return ' + null if null else f'fail acp.wire.missing({q(key)})'} }}\n"
     body += unknown
     names = ", ".join(q(b) for b in dict.fromkeys([*base, *sorted(envelope(owner or name))]))
-    body += f"        match tag {{\n{read}            _ => .Other(acp.wire.unknown(raw, move tag, [{names}])?),\n        }}\n"
+    other = f".Other(acp.wire.unknown(raw, move tag, [{names}])?)"
+    if needed:
+        other = f"{{\n{needed}                {other}\n            }}"
+    body += f"        match tag {{\n{read}            _ => {other},\n        }}\n"
     return out + impl(name, OBJECT_TO_JSON.format(name=name), body)
 
 

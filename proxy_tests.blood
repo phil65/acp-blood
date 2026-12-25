@@ -109,6 +109,15 @@ test "a proxy serves MCP over ACP" (v: u64) {
     assert took(mut p.peer)? == "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{\"result\":null}}\n"
 }
 
+test "a proxy in a v2 chain refuses a number that is no safe integer as an ID" {
+    let ask = "\"id\":9007199254740992,\"method\":\"session/list\""
+    let p = started(2)?
+    let refused = through(mut p, ask)?
+    assert refused.contains("-32600") && refused.contains("\"id\":null")
+    let old = started(1)?
+    assert through(mut old, ask)?.contains("\"id\":2,\"method\":\"proxy/successor\"")
+}
+
 test "an MCP answer is a result or an error" {
     let both: acp.wire.McpAnswer = std.json.decode("{\"error\":{\"code\":1},\"result\":2.50,\"_meta\":{}}")?
     assert both is .Result(_) && std.json.encode(both) == "{\"result\":2.50}"

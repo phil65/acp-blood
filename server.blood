@@ -425,7 +425,7 @@ priv fn Link.post<S>(mut l: Link, r: Request, extra: str, versions: [u16], mut l
     match routed {
         .Err(why) => l.respond(400, plain, why, keep)
         .Ok(message) => {
-            if seen is .Request { id, method, params } {
+            if seen is .Request { id, method, params } && acp.allows_id(lives[i].agent.version, id) {
                 let session = acp.net.session_of(method, params)
                 if session.is_none() && !acp.net.is_general(method, params) { session = named }
                 lives[i].routes.push(Route { id: id.clone(), session, method: method.clone() })
@@ -657,7 +657,8 @@ priv fn Live.sort<S>(mut v: Live<S>, line: str) {
         .Request { method, params, .. } => if acp.net.session_of(method, params) is .Some(s) { v.known(s) } else { 0 }
         .Note { method, params } => if acp.net.session_of(method, params) is .Some(s) { v.known(s) } else { 0 }
         .Answer { id, ok, session } => {
-            if v.first is .Some(f) && f == id {
+            // An error without an ID can only be about `initialize` as long as that has no answer.
+            if v.first is .Some(f) && (f == id || id is .Null) {
                 v.first = .None
                 v.answer = .Some((line.clone(), ok))
                 return

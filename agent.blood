@@ -76,6 +76,7 @@ pub fn Agent.next(mut a: Agent) -> Option<AgentEvent> {
     while a.peer.next() is .Some(m) {
         match m {
             .Request(r) => {
+                if !allows_id(version_for(r, a.version, a.versions), r.id) { a.peer.reject_id(); continue }
                 let event: Result<AgentEvent, jsonrpc.RpcError> = try a.admit(r)
                 match move event {
                     .Ok(e) => return .Some(move e)

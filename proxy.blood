@@ -133,6 +133,7 @@ pub fn Proxy.next(mut p: Proxy) -> Option<ProxyEvent> {
     while p.peer.next() is .Some(m) {
         match m {
             .Request(r) => {
+                if !allows_id(version_for(r, p.version, p.versions), r.id) { p.peer.reject_id(); continue }
                 let got: Result<Passing, jsonrpc.RpcError> = try p.admit(r)
                 match move got {
                     .Ok(x) => return .Some(.Request(move x))

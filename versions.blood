@@ -44,6 +44,19 @@ priv fn choose(versions: [u16], asked: ProtocolVersion) -> u16 fails { jsonrpc.R
         UnsupportedProtocolVersionErrorData { requested: asked, supported: move supported })
 }
 
+/// The version whose rules a request follows: the one of the connection, or for `initialize` the one that will be chosen.
+priv fn version_for(r: jsonrpc.Request, now: u16, versions: [u16]) -> u16 {
+    if r.method != "initialize" && r.method != "proxy/initialize" { return now }
+    let .Some(asked) = version_of(r.params ?? "{}") else { return 0 }
+    let chosen: Result<u16, jsonrpc.RpcError> = try choose(versions, asked)
+    chosen.ok() ?? 0
+}
+
+/// Whether a request may have this ID. In v2 a number must be one that every JSON parser reads exactly.
+fn allows_id(version: u16, id: jsonrpc.Id) -> bool {
+    !(version == 2 && id is .Int { value } && (value > 9_007_199_254_740_991 || value < -9_007_199_254_740_991))
+}
+
 /// A request for a version after v2, with what v2 can read of it. Rejecting it for the rest would
 /// take away the choice of the older version.
 priv fn newer_as_v2(raw: str) -> InitializeRequest {
