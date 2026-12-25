@@ -1,0 +1,32 @@
+namespace acp.server
+
+/// Sends `raw` to a server for `on` and nothing after it, and gives what comes back before it hangs up.
+priv fn reply_to(raw: str, on: (mut u64, move acp.AgentEvent, mut acp.Agent) -> ()) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = http.listen_on(0x7f00_0001, 0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let out = std.bytes.Bytes.new()
+    scope {
+        let server = fork { let _ = try serve(listener, Options {}, [2], || 0u64, on) }
+        let r: Result<(), std.sys.IoError> = try {
+            let fd = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, raw)?
+            std.sys.Net.shutdown_write(fd)?
+            while std.sys.Net.recv(fd, mut out)? > 0 {}
+        }
+        std.tasks.Task.cancel(move server)
+        r?
+    }
+    out.to_str() ?? ""
+}
+
+test "a half-closed client gets an answer that takes the agent some time" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"}}}"
+    let r = provide { std.sys.Host, std.tasks.PoolTasks } {
+        reply_to("POST /acp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body") { mut _n, move e, mut a =>
+            if e is .Wake { a.reply(jsonrpc.Id.int(1), true) } else { a.wake_after(50_000_000) }
+        }?
+    }
+    assert r.starts_with("HTTP/1.1 200") && r.contains("acp-connection-id: ") && r.contains("\"result\":true")
+}
