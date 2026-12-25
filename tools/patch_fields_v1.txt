@@ -19,3 +19,4 @@ SubagentUpdate.cwd
 SubagentUpdate.description
 SubagentUpdate.state
 SubagentUpdate.title
+UsageUpdate.cumulativeUsage

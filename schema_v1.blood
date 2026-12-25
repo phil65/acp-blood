@@ -7427,7 +7427,7 @@ pub struct UsageUpdate {
     /// Cumulative session cost (optional).
     pub cost: Option<Cost> = .None
     /// **UNSTABLE**
-    pub cumulative_usage: Option<CumulativeUsage> = .None
+    pub cumulative_usage: std.FieldPatch<CumulativeUsage> = .Unchanged
     /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
     pub meta: Option<std.json.Value> = .None
 }
@@ -7436,7 +7436,7 @@ pub fn UsageUpdate.put_fields(x: UsageUpdate, mut out: [u8], mut at: u64, mut fi
     acp.wire.field(mut out, mut at, mut first, "used", x.used)
     acp.wire.field(mut out, mut at, mut first, "size", x.size)
     acp.wire.field_opt(mut out, mut at, mut first, "cost", x.cost)
-    acp.wire.field_opt(mut out, mut at, mut first, "cumulativeUsage", x.cumulative_usage)
+    acp.wire.field_patch(mut out, mut at, mut first, "cumulativeUsage", x.cumulative_usage)
     acp.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
 }
 
@@ -7457,14 +7457,14 @@ impl std.Json for UsageUpdate {
         let f_used: Option<u64> = .None
         let f_size: Option<u64> = .None
         let f_cost: Option<Cost> = .None
-        let f_cumulative_usage: Option<CumulativeUsage> = .None
+        let f_cumulative_usage: std.FieldPatch<CumulativeUsage> = .Unchanged
         let f_meta: Option<std.json.Value> = .None
         p.enter_object()?
         while p.next_field_key()? is .Some(k) {
             if std.json.key_eq(k, "used") { f_used = .Some(p.decode<u64>()?) }
             else if std.json.key_eq(k, "size") { f_size = .Some(p.decode<u64>()?) }
             else if std.json.key_eq(k, "cost") { f_cost = acp.wire.opt<Cost>(p.read_raw()?) }
-            else if std.json.key_eq(k, "cumulativeUsage") { f_cumulative_usage = acp.wire.opt<CumulativeUsage>(p.read_raw()?) }
+            else if std.json.key_eq(k, "cumulativeUsage") { f_cumulative_usage = acp.wire.patch<CumulativeUsage>(p.read_raw()?) }
             else if std.json.key_eq(k, "_meta") { f_meta = acp.wire.opt<std.json.Value>(p.read_raw()?) }
             else { p.skip_value()? }
         }

@@ -8960,7 +8960,7 @@ pub struct UsageUpdate {
     /// Cumulative session cost.
     pub cost: std.FieldPatch<Cost> = .Unchanged
     /// **UNSTABLE**
-    pub cumulative_usage: Option<CumulativeUsage> = .None
+    pub cumulative_usage: std.FieldPatch<CumulativeUsage> = .Unchanged
     /// The _meta property is reserved by ACP to allow Clients and Agents to attach additional metadata to their interactions. Omitted leaves the stored metadata unchanged. `null` clears it. An object patches the stored metadata by top-level key: keys it omits are unchanged, a key set to `null` is removed, and any other value replaces that key's stored value without merging nested objects. Beyond this patch rule, implementations MUST NOT assign meaning to keys they do not recognize.
     pub meta: std.FieldPatch<std.json.Value> = .Unchanged
 }
@@ -8969,7 +8969,7 @@ pub fn UsageUpdate.put_fields(x: UsageUpdate, mut out: [u8], mut at: u64, mut fi
     acp.wire.field_patch(mut out, mut at, mut first, "used", x.used)
     acp.wire.field_patch(mut out, mut at, mut first, "size", x.size)
     acp.wire.field_patch(mut out, mut at, mut first, "cost", x.cost)
-    acp.wire.field_opt(mut out, mut at, mut first, "cumulativeUsage", x.cumulative_usage)
+    acp.wire.field_patch(mut out, mut at, mut first, "cumulativeUsage", x.cumulative_usage)
     acp.wire.field_patch(mut out, mut at, mut first, "_meta", x.meta)
 }
 
@@ -8990,14 +8990,14 @@ impl std.Json for UsageUpdate {
         let f_used: std.FieldPatch<u64> = .Unchanged
         let f_size: std.FieldPatch<u64> = .Unchanged
         let f_cost: std.FieldPatch<Cost> = .Unchanged
-        let f_cumulative_usage: Option<CumulativeUsage> = .None
+        let f_cumulative_usage: std.FieldPatch<CumulativeUsage> = .Unchanged
         let f_meta: std.FieldPatch<std.json.Value> = .Unchanged
         p.enter_object()?
         while p.next_field_key()? is .Some(k) {
             if std.json.key_eq(k, "used") { f_used = p.decode<std.FieldPatch<u64>>()? }
             else if std.json.key_eq(k, "size") { f_size = p.decode<std.FieldPatch<u64>>()? }
             else if std.json.key_eq(k, "cost") { f_cost = acp.wire.patch<Cost>(p.read_raw()?) }
-            else if std.json.key_eq(k, "cumulativeUsage") { f_cumulative_usage = acp.wire.opt<CumulativeUsage>(p.read_raw()?) }
+            else if std.json.key_eq(k, "cumulativeUsage") { f_cumulative_usage = acp.wire.patch<CumulativeUsage>(p.read_raw()?) }
             else if std.json.key_eq(k, "_meta") { f_meta = acp.wire.patch<std.json.Value>(p.read_raw()?) }
             else { p.skip_value()? }
         }
