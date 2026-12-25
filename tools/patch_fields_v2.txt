@@ -44,6 +44,7 @@ ToolCallUpdate.status
 ToolCallUpdate.title
 UsageUpdate._meta
 UsageUpdate.cost
+UsageUpdate.cumulativeUsage
 UsageUpdate.size
 UsageUpdate.used
 UserMessage._meta
