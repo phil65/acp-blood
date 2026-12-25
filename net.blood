@@ -304,6 +304,9 @@ pub fn Frames.next(mut f: Frames, mut w: Wire) -> Option<str> needs { std.sys.Ra
 
 pub fn Frames.send_text(f: Frames, mut w: Wire, text: [u8]) needs { std.sys.Random } fails { std.sys.IoError } { if !f.closing { f.send(mut w, 0x1, text)? } }
 
+/// Asks for a sign of life. [[Frames.next]] skips the answer.
+pub fn Frames.ping(f: Frames, mut w: Wire) needs { std.sys.Random } fails { std.sys.IoError } { if !f.closing { f.send(mut w, 0x9, "")? } }
+
 priv fn Frames.send(f: Frames, mut w: Wire, opcode: u8, payload: [u8]) needs { std.sys.Random } fails { std.sys.IoError } {
     let mask: Option<[u8; 4]> = .None
     if f.client {
