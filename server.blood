@@ -496,15 +496,19 @@ priv fn Link.events<S>(mut l: Link, r: Request, extra: str, mut lives: Vec<Live<
 priv fn Link.upgrade<S>(mut l: Link, r: Request, extra: str, versions: [u16], mut lives: Vec<Live<S>>, mut count: u64, fresh: () -> S)
     needs { std.sys.Random } fails { std.sys.IoError }
 {
-    let key = l.header(r.head, "sec-websocket-key") ?? ""
-    if (l.header(r.head, "sec-websocket-version") ?? "") != "13" || key.len() == 0 {
+    if (l.header(r.head, "sec-websocket-version") ?? "") != "13" {
         l.respond(426, "sec-websocket-version: 13\r\n$TEXT$extra", "a WebSocket version 13 upgrade is required", r.head.keep_alive)
+        return
+    }
+    let accept = http.websocket_accept_key(l.header(r.head, "sec-websocket-key") ?? "")
+    if accept == "" {
+        l.respond(400, "$TEXT$extra", "Sec-WebSocket-Key must be 16 bytes in base64", r.head.keep_alive)
         return
     }
     let i = open(mut lives, mut count, versions, fresh)?
     lives[i].streams[0].session = .Some(SOCKET)
     lives[i].streams[0].reader = l.wire.token
-    l.wire.output.push_str("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n${extra}acp-connection-id: ${lives[i].id}\r\nsec-websocket-accept: ${http.websocket_accept_key(key)}\r\n\r\n")
+    l.wire.output.push_str("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n${extra}acp-connection-id: ${lives[i].id}\r\nsec-websocket-accept: $accept\r\n\r\n")
     l.use = .Socket { n: lives[i].n, frames: acp.net.Frames.new(false) }
     // Its first messages may be here already.
     l.again = true

@@ -120,6 +120,12 @@ def own_rules(origin, upgrade):
         tail = data[-5:] if not data.endswith(b"\r\n\r\nok") else b""
     check("and gets all of it", got, want)
 
+    head, key = upgrade.rsplit(" ", 1)
+    for wrong in ("", "not-a-key", key.strip()[4:]):
+        s = socket.create_connection(("127.0.0.1", PORT), 5)
+        s.sendall(f"{head} {wrong}\r\n\r\n".encode())
+        check(f"WebSocket key {wrong!r}", s.recv(100).split()[1], b"400")
+
     s = socket.create_connection(("127.0.0.1", PORT), 5)
     s.sendall(f"{upgrade}\r\n".encode() + b"\x01\x81\0\0\0\0{" + b"\x82\x81\0\0\0\0x")
     check("binary amid text", s.makefile("rb").read()[-4:], b"\x88\x02\x03\xea")
