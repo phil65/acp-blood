@@ -12,7 +12,8 @@ pub struct Options {
     pub health: bool = true
     /// The longest accepted body of a POST, in bytes.
     pub max_body: u64 = 16_777_216
-    /// How often a quiet event stream gets a comment, so that nothing between closes it.
+    /// How often a quiet event stream gets a comment and a quiet WebSocket a ping. This keeps what is between from
+    /// closing it, and uncovers a client that is gone.
     pub beat_ns: u64 = 15_000_000_000
     /// How long an unused HTTP connection stays open.
     pub idle_ns: u64 = 300_000_000_000
@@ -561,7 +562,9 @@ priv fn Link.write<S>(mut l: Link, options: Options, mut lives: Vec<Live<S>>, no
             while l.wire.pending() < AHEAD {
                 let .Some(line) = lives[i].streams[0].take() else { break }
                 frames.send_text(mut l.wire, line)?
+                l.at = now
             }
+            if quiet >= options.beat_ns { frames.ping(mut l.wire)?; l.at = now }
             true
         }
         .Last { linger } => quiet < STUCK && !(l.wire.is_flushed() && (!linger || quiet > 1_000_000_000))
