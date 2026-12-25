@@ -95,6 +95,15 @@ def own_rules(origin, upgrade):
     check("content type in capitals", status, 200)
     check("another content type", request("POST", "{}", content_type="application/json-seq")[0], 415)
 
+    def accepting(*lines):
+        s = socket.create_connection(("127.0.0.1", PORT), 5)
+        listed = "".join(f"Accept: {line}\r\n" for line in lines)
+        s.sendall(f"GET /acp HTTP/1.1\r\nHost: x\r\n{listed}Acp-Connection-Id: {headers['acp-connection-id']}\r\n\r\n".encode())
+        return s.recv(100).split()[1]
+
+    check("Accept without events", accepting("application/json", "*/*"), b"406")
+    check("Accept in two lines", accepting("application/json", "Text/Event-Stream"), b"200")
+
     # Who has nothing more to say still gets the answer.
     s = socket.create_connection(("127.0.0.1", PORT), 5)
     s.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n" * 2)

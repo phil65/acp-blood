@@ -319,6 +319,16 @@ priv fn Link.header(l: Link, head: http.RequestHead, name: str) -> Option<str> {
     (try std.text.from_utf8_slice(l.wire.input.view_span(at))).ok()
 }
 
+/// The value of a header that is a list, which may take several lines.
+priv fn Link.whole_header(l: Link, head: http.RequestHead, name: str) -> str {
+    let from = head.headers.off.to_u64()
+    let all: Vec<str> = Vec.new()
+    for line in std.text.from_utf8_lossy(l.wire.input.view_of()[from..from + head.headers.len.to_u64()]).split("\r\n") {
+        if (try line.split_once(":")) is .Ok(p) && p.before.eq_ignore_ascii_case(name) { all.push(p.after.trim().clone()) }
+    }
+    std.text.join(all, ",")
+}
+
 /// Queues a response. `headers` are whole lines.
 priv fn Link.respond(mut l: Link, status: u16, headers: str, body: str, keep: bool) {
     l.wire.output.push_str("HTTP/1.1 $status ${http.reason(status)}\r\n${headers}content-length: ${body.len()}\r\n")
@@ -470,7 +480,7 @@ priv fn with_session(text: str, params: Option<str>, session: str) -> Result<str
 priv fn Link.events<S>(mut l: Link, r: Request, extra: str, mut lives: Vec<Live<S>>) {
     let keep = r.head.keep_alive
     let plain = "$TEXT$extra"
-    if !std.text.lower(l.header(r.head, "accept") ?? "").contains("text/event-stream") {
+    if !std.text.lower(l.whole_header(r.head, "accept")).contains("text/event-stream") {
         l.respond(406, plain, "client must accept text/event-stream", keep)
         return
     }
