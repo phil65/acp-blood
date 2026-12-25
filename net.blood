@@ -254,6 +254,8 @@ pub struct Frames {
     priv client: bool
     /// The parts of a message that is not whole yet.
     priv parts: Option<std.bytes.Bytes>
+    /// More of a binary message is to come, which is skipped too.
+    priv skipping: bool
     /// A close frame is on its way.
     priv closing: bool
     /// The other side has broken the protocol in the way that this close code names, or 0.
@@ -263,7 +265,7 @@ pub struct Frames {
 /// How much may wait to go out before pings get no answer any more. Only the latest needs one.
 const PONGS: u64 = 65_536
 
-pub fn Frames.new(client: bool) -> Frames { Frames { client, parts: .None, closing: false, fault: 0 } }
+pub fn Frames.new(client: bool) -> Frames { Frames { client, parts: .None, skipping: false, closing: false, fault: 0 } }
 
 /// The next text message in what `w` has read. Answers pings, skips binary messages, and ends the
 /// connection when the other side closes it or breaks the protocol.
@@ -280,9 +282,10 @@ pub fn Frames.next(mut f: Frames, mut w: Wire) -> Option<str> needs { std.sys.Ra
                     0x8 => f.end(mut w, 1000)?
                     0x9 => if w.pending() < PONGS { f.send(mut w, 0xa, frame.payload)? }
                     0xa => {}
-                    0x2 => if f.parts.is_some() { f.blame(mut w, 1002)? } else if !frame.fin { f.blame(mut w, 1003)? }
+                    0x2 => if f.parts.is_some() || f.skipping { f.blame(mut w, 1002)? } else { f.skipping = !frame.fin }
+                    0x0 if f.skipping => f.skipping = !frame.fin
                     op => {
-                        if (op == 0x0) != f.parts.is_some() { f.blame(mut w, 1002)?; return .None }
+                        if (op == 0x0) != f.parts.is_some() || f.skipping { f.blame(mut w, 1002)?; return .None }
                         let whole = std.mem.replace(mut f.parts, .None) ?? std.bytes.Bytes.new()
                         if whole.len() + frame.payload.len() > MAX_MESSAGE { f.blame(mut w, 1009)?; return .None }
                         whole.push_bytes(frame.payload)

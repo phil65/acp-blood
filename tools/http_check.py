@@ -124,6 +124,10 @@ def own_rules(origin, upgrade):
     s.sendall(f"{upgrade}\r\n".encode() + b"\x01\x81\0\0\0\0{" + b"\x82\x81\0\0\0\0x")
     check("binary amid text", s.makefile("rb").read()[-4:], b"\x88\x02\x03\xea")
 
+    s = socket.create_connection(("127.0.0.1", PORT), 5)
+    s.sendall(f"{upgrade}\r\n".encode() + b"\x02\x81\0\0\0\0x" + b"\x81\x81\0\0\0\0{")
+    check("text amid binary", s.makefile("rb").read()[-4:], b"\x88\x02\x03\xea")
+
 
 def main():
     # What is refused before any connection matters.
@@ -243,6 +247,9 @@ def main():
 
     raw = json.dumps(INIT).encode()
     send(2, b"ignored")
+    send(2, b"ignored ", fin=0)
+    send(0, b"as ", fin=0)
+    send(0, b"well")
     send(1, raw[:20], fin=0)
     send(9, b"ping")
     send(0, raw[20:])
