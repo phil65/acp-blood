@@ -174,6 +174,12 @@ pub fn Watch.wait(mut w: Watch, timeout_ns: u64) -> Vec<u64> needs { std.sys.Pol
     out
 }
 
+/// The time on the clock in `ns` nanoseconds, or the last there is.
+pub fn after(ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    now + std.num.min(ns, std.u64.MAX - now)
+}
+
 /// Connects to `url`, with TLS for `https`. Every address of the host is tried in turn.
 /// `roots` are the certificates to trust instead of this machine's.
 pub fn Watch.dial(mut w: Watch, url: http.Url, timeout_ns: u64, roots: Option<tls.TrustStore>) -> Wire
@@ -181,7 +187,7 @@ pub fn Watch.dial(mut w: Watch, url: http.Url, timeout_ns: u64, roots: Option<tl
 {
     let host = bare(url.host)
     let addresses: Vec<str> = try { http.HostLookup.resolve(host)? } catch { e => fail std.sys.io(.NotFound, "cannot resolve $host: $e") }
-    let deadline = std.sys.Clock.now() + timeout_ns
+    let deadline = after(timeout_ns)
     let last = std.sys.io(.NotFound, "$host has no address")
     for a in addresses {
         let ip = std.sys.IpAddr.parse(a) ?? continue

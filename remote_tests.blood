@@ -12,6 +12,27 @@ test "the endpoint of a URL" {
     assert (try endpoint("ftp://a", Options {})).is_err()
 }
 
+@timeout(ms: 30_000)
+test "a connection may take any time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = http.listen_on(0x7f00_0001, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let hello = acp.InitializeRequest { protocol_version: acp.ProtocolVersion { value: acp.VERSION }, info: acp.Implementation { name: "t", version: "1" } }
+        let options = Options { connect_ns: std.u64.MAX }
+        scope {
+            let server = fork { let _ = try acp.server.serve(listener, acp.server.Options {}, [2], || 0u64) { mut _n, move e, mut a => if e is .Call { id, .. } { a.reject(id, jsonrpc.RpcError.internal_error("no")) } } }
+            for scheme in ["http", "ws"] {
+                let got: Result<bool, std.sys.IoError> = try connect("$scheme://127.0.0.1:$port", options) { mut c =>
+                    try { let _ = c.initialize(hello)?; false } catch { acp.CallError.Refused(_) => true, acp.CallError.Closed | acp.CallError.Malformed(_) => false, std.sys.IoError { .. } => false }
+                }
+                assert got is .Ok(true)
+            }
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}
+
 test "events may arrive cut anywhere" (seed: u64) {
     let whole = std.bytes.of_str(": hello\r\n\r\ndata: a\r\ndata:b\r\n\r\nid: 1\nevent: x\ndata: é\n\ndata\n\n:\n\ndata: c\r\rdata: lost")
     let e = Events {}
