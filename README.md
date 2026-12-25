@@ -2,7 +2,7 @@
 
 The [Agent Client Protocol](https://agentclientprotocol.com) for [Blood](https://github.com/anomalyco/blood):
 types, JSON codecs, clients, agents and proxies, in v1 and v2, over stdio, HTTP and WebSocket. An
-experiment, written against Blood 0.0.21; both Blood and ACP v2 still change.
+experiment, written against Blood 0.0.23; both Blood and ACP v2 still change.
 
 ## Install
 
