@@ -148,11 +148,13 @@ pub fn Watch.update(mut w: Watch, mut wire: Wire) needs { std.sys.Net, std.sys.P
     let writing = !wire.broken && !wire.is_flushed()
     // The end of the input would be reported over and over.
     let reading = !wire.ended && !wire.paused
-    if (writing == wire.writing && reading == wire.reading) || !(writing || reading) { return }
+    if writing == wire.writing && reading == wire.reading { return }
     wire.writing = writing
     wire.reading = reading
     let raw: i32 = if wire.link is .Some(d) { d.fd() } else { return }
     let want = if !writing { std.sys.Interest.of(.Readable) } else if reading { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Writable) }
+    // Something has to be asked for, but then only what is new counts.
+    if !writing && !reading { want = want.with(.Edge) }
     let changed = try std.sys.Poll.modify(mut w.poll, raw, std.sys.Token { raw: wire.token }, want)
     if changed.is_err() { wire.broken = true }
 }
