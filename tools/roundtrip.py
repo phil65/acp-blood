@@ -90,7 +90,8 @@ def make(r: random.Random, o: dict, owner: str = "", depth: int = 0) -> object:
         case "string":
             return r.choice(TEXT)
         case "integer":
-            return r.choice(INTS.get(o.get("format", ""), [-(2**63), -1, 0, 2**63 - 1]))
+            low, high = o.get("minimum", -(2**63)), o.get("maximum", 2**64)
+            return r.choice([n for n in INTS.get(o.get("format", ""), [-(2**63), 1 - 2**53, -1, 0, 2**53 - 1, 2**63 - 1]) if low <= n <= high] or [low])
         case "number":
             return r.choice([0.5, 1.25, -3.5, 1e21])
         case "boolean":

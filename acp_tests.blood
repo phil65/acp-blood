@@ -175,3 +175,53 @@ test "while initialize has no answer, nothing else is accepted" {
     a.reply(jsonrpc.Id.int(1), true)
     assert a.version == 2
 }
+
+test "v2 answers a number that is no safe integer without its ID, v1 takes it" {
+    let big = "9007199254740992"
+    let a = acp.Agent.new([1, 2])
+    a.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":-$big,\"method\":\"initialize\",\"params\":{\"protocolVersion\":2}}\n")
+    assert a.next().is_none()
+    let refused = sent(mut a)?
+    assert refused.contains("-32600") && refused.contains("\"id\":null")
+    a.peer.feed(HELLO)
+    assert a.next().is_some()
+    a.reply(jsonrpc.Id.int(1), true)
+    for id in ["9007199254740991", "-9007199254740991", "\"$big\""] {
+        a.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/list\"}\n")
+        assert a.next() is .Some(.Call { id: got, .. }) && std.json.encode(got) == id
+    }
+    a.peer.output.clear()
+    a.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":$big,\"method\":\"session/list\"}\n")
+    assert a.next().is_none()
+    assert sent(mut a)?.contains("\"id\":null")
+
+    let old = acp.Agent.new([1, 2])
+    old.peer.feed("{\"jsonrpc\":\"2.0\",\"id\":$big,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+    assert old.next() is .Some(.V1Call { id, .. }) && std.json.encode(id) == big
+}
+
+test "a client answers such a number from a v2 agent itself" {
+    let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let output: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move output)
+    let _ = input.send(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":9007199254740992,\"method\":\"_x\"}\n").view_of().to_vec())
+    input.close()
+    let c = acp.Client.over(acp.Pipe { input: move input, output: output.sink(), waker: .None })
+    let got: Option<acp.ClientEvent> = .None
+    provide { std.sys.Host } {
+        got = (try c.next(std.u64.MAX)).ok() ?? .None
+        c.close()
+    }
+    assert got.is_none()
+    let said: str = if (try output.recv()) is .Ok(bytes) { std.text.from_utf8_lossy(bytes) } else { "" }
+    assert said.contains("-32600") && said.contains("\"id\":null")
+}
+
+test "an unknown union member has the fields that all members have" {
+    let s: acp.McpServer = std.json.decode("{\"type\":\"_custom\",\"name\":\"n\"}")?
+    assert s is .Other(u) && std.json.encode(u.value) == "{\"type\":\"_custom\",\"name\":\"n\"}"
+    for bad in ["{\"type\":\"_custom\"}", "{\"type\":\"_custom\",\"name\":1}"] { assert (try std.json.decode<acp.McpServer>(bad)).is_err() }
+    let option = "\"type\":\"_slider\",\"configId\":\"c\",\"name\":\"n\""
+    let r: acp.NewSessionResponse = std.json.decode("{\"sessionId\":\"s\",\"configOptions\":[{$option},{$option,\"currentValue\":null}]}")?
+    assert r.config_options.len() == 1
+}

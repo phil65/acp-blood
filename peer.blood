@@ -143,6 +143,9 @@ pub fn Peer.respond<T: std.Json>(mut p: Peer, id: jsonrpc.Id, result: T) {
     p.output.push_byte('\n')
 }
 
+/// Answers a request whose ID [[allows_id]] rules out. The answer cannot repeat such an ID.
+fn Peer.reject_id(mut p: Peer) { p.reject(.Null, jsonrpc.RpcError.invalid_request_msg("a numeric request ID must be between -(2^53 - 1) and 2^53 - 1")) }
+
 /// Answers a request with an error.
 pub fn Peer.reject(mut p: Peer, id: jsonrpc.Id, e: jsonrpc.RpcError) {
     jsonrpc.encode_error_into(id, e, mut p.output)

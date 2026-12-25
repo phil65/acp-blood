@@ -154,6 +154,11 @@ def main():
     status, headers, body = post(call(1, "initialize", protocolVersion="?"))
     check("bad initialize", (status, "acp-connection-id" in headers, "error" in json.loads(body)), (200, False, True))
 
+    # An ID that v2 does not allow comes back as `null`, for later requests as well.
+    status, headers, body = post(INIT | {"id": 2**53})
+    answer = json.loads(body)
+    check("bad ID", (status, "acp-connection-id" in headers, answer["id"], answer["error"]["code"]), (200, False, None, -32600))
+
     # Requests sent at once are answered in order.
     s = socket.create_connection(("127.0.0.1", PORT), 5)
     body = json.dumps(INIT).encode()
@@ -194,6 +199,9 @@ def main():
     # What is no JSON is the agent's to answer.
     check("broken", post("{", acp_connection_id=a)[0], 202)
     check("broken's answer", general.next()["error"]["code"], -32700)
+    check("later bad ID", post(call(2**53, "session/list"), acp_connection_id=a)[0], 202)
+    answer = general.next()
+    check("its answer", (answer["id"], answer["error"]["code"]), (None, -32600))
 
     # A stream waits for its reader, and a session nobody named is forgotten with it.
     stream.close()

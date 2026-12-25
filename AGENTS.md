@@ -31,8 +31,8 @@ The generator stops at shapes its codecs would get wrong. `tools/patch_fields_v*
 
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
-| ACP v1 (unstable schema) | https://github.com/agentclientprotocol/agent-client-protocol/tree/main/schema/v1 | commit in `schema/COMMIT` (2026-12-22) | `schema/v1/` | newer commits on `schema/v1` |
-| ACP v2 (unstable schema) | https://github.com/agentclientprotocol/agent-client-protocol/tree/main/schema/v2 | commit in `schema/COMMIT` (2026-12-22) | `schema/v2/` | newer commits on `schema/v2` |
+| ACP v1 (unstable schema) | https://github.com/agentclientprotocol/agent-client-protocol/tree/main/schema/v1 | commit in `schema/COMMIT` (2026-12-24) | `schema/v1/` | newer commits on `schema/v1` |
+| ACP v2 (unstable schema) | https://github.com/agentclientprotocol/agent-client-protocol/tree/main/schema/v2 | commit in `schema/COMMIT` (2026-12-24) | `schema/v2/` | newer commits on `schema/v2` |
 | ACP over HTTP and WebSocket | https://agentclientprotocol.com/rfds/streamable-http-websocket-transport | the behaviour of `agent-client-protocol-http` 5.10.0 | `server.blood`, `remote.blood`, `message.blood` | newer releases of the Rust SDK |
 | Proxy chains | https://agentclientprotocol.com/rfds/proxy-chains | revision of 2026-11-01 | `proxy.blood` | the RFD's revision history |
 | MCP over ACP | https://agentclientprotocol.com/rfds/mcp-over-acp | `schema/COMMIT` | `McpAnswer` in `wire.blood` | as the schemas |

@@ -173,6 +173,7 @@ priv fn Client.take(mut c: Client) -> Option<ClientEvent> {
     while c.peer.next() is .Some(m) {
         match m {
             .Request(r) => {
+                if !allows_id(c.version, r.id) { c.peer.reject_id(); continue }
                 let event: Result<ClientEvent, jsonrpc.RpcError> = try c.called(r)
                 match move event {
                     .Ok(e) => return .Some(move e)
