@@ -26,6 +26,7 @@ transport, the HTTP rules (`tools/http_check.py`), a proxy chain if the Rust con
 `python3 -I tools/generate.py --fetch COMMIT` downloads both schemas, writes `schema/COMMIT` and generates the code.
 The generator stops at shapes its codecs would get wrong. `tools/patch_fields_v*.txt` list the fields where omitted,
 `null` and a value differ; they come from `MaybeUndefined` in the Rust schema crate, because JSON Schema cannot say it.
+It also stops at a field that is not listed although its description says that `null` clears it; not all say so.
 
 ## Specs
 

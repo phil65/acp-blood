@@ -314,7 +314,7 @@ priv fn Net.upgrade(mut n: Net)
     n.socket.push_linear(n.watch.dial(n.target, n.options.connect_ns, n.options.roots)?)
     n.socket[0].output.push_str(head)
     let reply = Reply {}
-    let deadline = std.sys.Clock.now() + n.options.connect_ns
+    let deadline = acp.net.after(n.options.connect_ns)
     while !reply.done {
         n.watch.update(mut n.socket[0])
         let now = std.sys.Clock.now()

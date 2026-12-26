@@ -165,6 +165,8 @@ class Field:
         self.items = bool(p.get("x-deserialize-skip-invalid-items"))
         self.null_ok = bool(p.get("x-deserialize-default-on-null"))
         self.required = required
+        clears = re.search(r"`null`\s+clears", self.doc or "")
+        assert not clears or f"{owner}.{key}" in PATCH, f"{owner}.{key}: `null` clears it, so tools/patch_fields_v{VERSION}.txt should list it"
         if f"{owner}.{key}" in PATCH:
             self.kind = "patch"
         elif required and not null:

@@ -12,7 +12,8 @@ pub struct Options {
     pub health: bool = true
     /// The longest accepted body of a POST, in bytes.
     pub max_body: u64 = 16_777_216
-    /// How often a quiet event stream gets a comment, so that nothing between closes it.
+    /// How often a quiet event stream gets a comment and a quiet WebSocket a ping. This keeps what is between from
+    /// closing it, and uncovers a client that is gone.
     pub beat_ns: u64 = 15_000_000_000
     /// How long an unused HTTP connection stays open.
     pub idle_ns: u64 = 300_000_000_000
@@ -319,6 +320,16 @@ priv fn Link.header(l: Link, head: http.RequestHead, name: str) -> Option<str> {
     (try std.text.from_utf8_slice(l.wire.input.view_span(at))).ok()
 }
 
+/// The value of a header that is a list, which may take several lines.
+priv fn Link.whole_header(l: Link, head: http.RequestHead, name: str) -> str {
+    let from = head.headers.off.to_u64()
+    let all: Vec<str> = Vec.new()
+    for line in std.text.from_utf8_lossy(l.wire.input.view_of()[from..from + head.headers.len.to_u64()]).split("\r\n") {
+        if (try line.split_once(":")) is .Ok(p) && p.before.eq_ignore_ascii_case(name) { all.push(p.after.trim().clone()) }
+    }
+    std.text.join(all, ",")
+}
+
 /// Queues a response. `headers` are whole lines.
 priv fn Link.respond(mut l: Link, status: u16, headers: str, body: str, keep: bool) {
     l.wire.output.push_str("HTTP/1.1 $status ${http.reason(status)}\r\n${headers}content-length: ${body.len()}\r\n")
@@ -470,7 +481,7 @@ priv fn with_session(text: str, params: Option<str>, session: str) -> Result<str
 priv fn Link.events<S>(mut l: Link, r: Request, extra: str, mut lives: Vec<Live<S>>) {
     let keep = r.head.keep_alive
     let plain = "$TEXT$extra"
-    if !std.text.lower(l.header(r.head, "accept") ?? "").contains("text/event-stream") {
+    if !std.text.lower(l.whole_header(r.head, "accept")).contains("text/event-stream") {
         l.respond(406, plain, "client must accept text/event-stream", keep)
         return
     }
@@ -496,15 +507,19 @@ priv fn Link.events<S>(mut l: Link, r: Request, extra: str, mut lives: Vec<Live<
 priv fn Link.upgrade<S>(mut l: Link, r: Request, extra: str, versions: [u16], mut lives: Vec<Live<S>>, mut count: u64, fresh: () -> S)
     needs { std.sys.Random } fails { std.sys.IoError }
 {
-    let key = l.header(r.head, "sec-websocket-key") ?? ""
-    if (l.header(r.head, "sec-websocket-version") ?? "") != "13" || key.len() == 0 {
+    if (l.header(r.head, "sec-websocket-version") ?? "") != "13" {
         l.respond(426, "sec-websocket-version: 13\r\n$TEXT$extra", "a WebSocket version 13 upgrade is required", r.head.keep_alive)
+        return
+    }
+    let accept = http.websocket_accept_key(l.header(r.head, "sec-websocket-key") ?? "")
+    if accept == "" {
+        l.respond(400, "$TEXT$extra", "Sec-WebSocket-Key must be 16 bytes in base64", r.head.keep_alive)
         return
     }
     let i = open(mut lives, mut count, versions, fresh)?
     lives[i].streams[0].session = .Some(SOCKET)
     lives[i].streams[0].reader = l.wire.token
-    l.wire.output.push_str("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n${extra}acp-connection-id: ${lives[i].id}\r\nsec-websocket-accept: ${http.websocket_accept_key(key)}\r\n\r\n")
+    l.wire.output.push_str("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n${extra}acp-connection-id: ${lives[i].id}\r\nsec-websocket-accept: $accept\r\n\r\n")
     l.use = .Socket { n: lives[i].n, frames: acp.net.Frames.new(false) }
     // Its first messages may be here already.
     l.again = true
@@ -514,8 +529,9 @@ priv fn Link.upgrade<S>(mut l: Link, r: Request, extra: str, versions: [u16], mu
 priv fn Link.write<S>(mut l: Link, options: Options, mut lives: Vec<Live<S>>, now: u64) -> bool needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
     l.wire.flush()
     if l.wire.broken { return false }
-    // A client that has said all it will still gets its answers, but nothing that is yet to come.
-    if l.wire.ended && ((l.wire.is_flushed() && !l.wire.paused && !l.again) || !(l.use is .Requests || l.use is .Last { .. })) { return false }
+    // A client that has said all it will still gets its answers, but nothing that is yet to come. `initialize` is
+    // answered by the agent, which may take its time.
+    if l.wire.ended && !(l.use is .Waiting { .. }) && ((l.wire.is_flushed() && !l.wire.paused && !l.again) || !(l.use is .Requests || l.use is .Last { .. })) { return false }
     if l.wire.moved != l.moved {
         l.moved = l.wire.moved
         l.at = now
@@ -561,7 +577,9 @@ priv fn Link.write<S>(mut l: Link, options: Options, mut lives: Vec<Live<S>>, no
             while l.wire.pending() < AHEAD {
                 let .Some(line) = lives[i].streams[0].take() else { break }
                 frames.send_text(mut l.wire, line)?
+                l.at = now
             }
+            if quiet >= options.beat_ns { frames.ping(mut l.wire)?; l.at = now }
             true
         }
         .Last { linger } => quiet < STUCK && !(l.wire.is_flushed() && (!linger || quiet > 1_000_000_000))

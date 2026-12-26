@@ -66,6 +66,16 @@ test "a patch tells omitted, null and a value apart" {
     assert std.json.encode(u) == "{\"toolCallId\":\"c\",\"title\":null,\"kind\":\"edit\",\"status\":\"_new\"}"
 }
 
+test "the running total of tokens can be cleared in both versions" {
+    for text in ["{\"used\":5,\"size\":9,\"cumulativeUsage\":null}", "{\"used\":5,\"size\":9,\"cumulativeUsage\":{\"totalTokens\":7}}", "{\"used\":5,\"size\":9}"] {
+        let new: acp.UsageUpdate = std.json.decode(text)?
+        let old: acp.v1.UsageUpdate = std.json.decode(text)?
+        assert std.json.encode(new) == text && std.json.encode(old) == text
+    }
+    let cleared: acp.UsageUpdate = std.json.decode("{\"cumulativeUsage\":null}")?
+    assert cleared.cumulative_usage is .Clear && cleared.cost is .Unchanged
+}
+
 test "malformed optional fields and list items are dropped" {
     let r: acp.InitializeResponse = std.json.decode("{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\",\"title\":5},\"capabilities\":7,\"authMethods\":[1,{\"type\":\"agent\",\"methodId\":\"m\",\"name\":\"n\"}]}")?
     assert r.info.title.is_none() && r.capabilities.session.is_none() && r.auth_methods.len() == 1
