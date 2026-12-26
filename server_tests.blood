@@ -24,9 +24,25 @@ priv fn reply_to(raw: str, on: (mut u64, move acp.AgentEvent, mut acp.Agent) -> 
 test "a half-closed client gets an answer that takes the agent some time" {
     let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"}}}"
     let r = provide { std.sys.Host, std.tasks.PoolTasks } {
-        reply_to("POST /acp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body") { mut _n, move e, mut a =>
+        reply_to("POST /acp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body") { mut _n, move e, mut a =>
             if e is .Wake { a.reply(jsonrpc.Id.int(1), true) } else { a.wake_after(50_000_000) }
         }?
     }
     assert r.starts_with("HTTP/1.1 200") && r.contains("acp-connection-id: ") && r.contains("\"result\":true")
+}
+
+test "who may use the endpoint" {
+    let none: Option<str> = .None
+    let plain = Options {}
+    for host in ["localhost", "LocalHost:80", "127.0.0.1:8080", "192.168.1.5", "[::1]", "[fe80::1]:80"] { assert admits(plain, .Some(host.clone()), none) }
+    for host in ["a.test", "a.test:80", "localhost.a.test", "127.0.0.1.a.test", "[::1", ""] { assert !admits(plain, .Some(host.clone()), none) }
+    assert admits(plain, none, none)
+    let local: Option<str> = .Some("localhost:80")
+    for origin in ["http://localhost:3000", "https://127.0.0.1", "http://[::1]:3000"] { assert admits(plain, local, .Some(origin.clone())) }
+    for origin in ["http://a.test", "http://localhost.a.test", "http://192.168.1.5", "null", ""] { assert !admits(plain, local, .Some(origin.clone())) }
+
+    let named = Options { hosts: ["Agent.test", "b.test:81"], origins: ["https://app.test"] }
+    for host in ["agent.test", "agent.test:80", "b.test:81"] { assert admits(named, .Some(host.clone()), .Some("https://app.test")) }
+    assert !admits(named, .Some("b.test:80"), none) && !admits(named, .Some("agent.test"), .Some("https://agent.test"))
+    assert admits(Options { hosts: ["*"], origins: ["*"] }, .Some("a.test"), .Some("http://a.test"))
 }

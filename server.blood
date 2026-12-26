@@ -1,13 +1,19 @@
 /// Serves an agent over Streamable HTTP (POST, GET with SSE, DELETE) and WebSocket, on one thread.
-/// It behaves like the Rust crate `agent-client-protocol-http` 5.9.0, but speaks only HTTP/1.1.
+/// It behaves like the Rust crate `agent-client-protocol-http` 5.9.0, but speaks only HTTP/1.1 and takes
+/// only the hosts and origins of its [[Options]].
 namespace acp.server
 
 pub struct Options {
     /// The endpoint.
     pub path: str = "/acp"
-    /// Web pages with one of these origins may connect, or any with `*`. Requests without an
-    /// `Origin` header are always let in, so this is no authentication.
+    /// Web pages with one of these origins, such as `https://example.com`, may connect, or any with
+    /// `*`. Requests without an `Origin` header do not come from a page and are always let in, so this
+    /// is no authentication.
     pub origins: Vec<str> = Vec.new()
+    /// The names the endpoint is reached by, such as `agent.example.com`, with or without a port, or
+    /// `*` for any. `localhost` and IP addresses always do. Needed for clients that use another name,
+    /// and behind a proxy that passes the original `Host` header on.
+    pub hosts: Vec<str> = Vec.new()
     /// Answer `GET /health` with `ok`.
     pub health: bool = true
     /// The longest accepted body of a POST, in bytes.
@@ -355,6 +361,32 @@ priv fn cors(options: Options, origin: Option<str>) -> str {
     "vary: origin\r\n"
 }
 
+/// Whether the endpoint may take a request with these headers.
+priv fn admits(options: Options, host: Option<str>, origin: Option<str>) -> bool {
+    if host is .Some(h) {
+        let name = name_of(h)
+        let numeric = (try std.sys.IpAddr.parse(acp.net.bare(name))).is_ok()
+        if !numeric && name != "localhost" && !listed(options.hosts, h) && !listed(options.hosts, name) { return false }
+    }
+    let .Some(o) = origin else { return true }
+    if listed(options.origins, o) { return true }
+    // A page on this computer. Whether it may read the answer is for `cors` to say.
+    let parts = (try o.split_once("://")).ok() ?? return false
+    let name = name_of(parts.after)
+    name == "localhost" || name == "127.0.0.1" || name == "[::1]"
+}
+
+priv fn listed(all: Vec<str>, name: str) -> bool {
+    for x in all { if x == "*" || x.eq_ignore_ascii_case(name) { return true } }
+    false
+}
+
+/// A host in lower case, without its port.
+priv fn name_of(host: str) -> str {
+    let end: u64 = if host.starts_with("[") { (host.find("]") ?? host.len() - 1) + 1 } else { host.find(":") ?? host.len() }
+    std.text.lower(host[0..end])
+}
+
 priv fn Link.answer<S>(mut l: Link, r: Request, options: Options, versions: [u16], mut lives: Vec<Live<S>>, mut count: u64, fresh: () -> S)
     needs { std.sys.Random } fails { std.sys.IoError }
 {
@@ -365,6 +397,8 @@ priv fn Link.answer<S>(mut l: Link, r: Request, options: Options, versions: [u16
     if path != options.path {
         let healthy = options.health && path == "/health" && r.head.method is .Get
         l.respond(if healthy { 200 } else { 404 }, "$TEXT$extra", if healthy { "ok" } else { "" }, keep)
+    } else if !admits(options, l.header(r.head, "host"), origin) {
+        l.respond(403, "$TEXT$extra", if r.head.method is .Head { "" } else { "this origin or host is not allowed" }, keep)
     } else {
         match r.head.method {
             .Post => l.post(r, extra, versions, mut lives, mut count, fresh)?

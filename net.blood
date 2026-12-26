@@ -208,7 +208,7 @@ pub fn Watch.dial(mut w: Watch, url: http.Url, timeout_ns: u64, roots: Option<tl
 }
 
 /// The host without the brackets that an IPv6 address has in a URL.
-priv fn bare(host: str) -> str { if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() } }
+pub fn bare(host: str) -> str { if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() } }
 
 /// The TLS handshake.
 priv fn Watch.secure(mut w: Watch, move fd: std.os.Fd, host: str, deadline: u64, roots: Option<tls.TrustStore>) -> Wire

@@ -90,7 +90,16 @@ def eventually(name, probe, want):
 def own_rules(origin, upgrade):
     headers = post(INIT, origin=origin)[1]
     check("initialize for a web page", headers.get("access-control-allow-origin"), origin)
-    check("a page of another site", post(INIT, origin="https://b.test")[1].get("access-control-allow-origin"), None)
+    status, refused, _ = post(INIT, origin="https://b.test")
+    check("a page of another site", (status, refused.get("access-control-allow-origin")), (403, None))
+    for method in ("GET", "DELETE", "OPTIONS"):
+        check(f"{method} by a page of another site", request(method, origin="https://b.test", accept="text/event-stream", acp_connection_id="x")[0], 403)
+        check(f"{method} for another host", request(method, host="b.test", accept="text/event-stream", acp_connection_id="x")[0], 403)
+    check("another host", post(INIT, host=f"b.test:{PORT}")[0], 403)
+    for host in ("localhost", f"LOCALHOST:{PORT}", f"[::1]:{PORT}", "192.0.2.1"):
+        check(f"as {host}", post(INIT, host=host)[0], 200)
+    check("a page on this computer", post(INIT, origin="http://localhost:3000")[0], 200)
+    check("health for another host", request("GET", path="/health", host="b.test")[0], 200)
     status = request("POST", json.dumps(INIT), content_type="Application/JSON; charset=utf-8")[0]
     check("content type in capitals", status, 200)
     check("another content type", request("POST", "{}", content_type="application/json-seq")[0], 415)
@@ -98,7 +107,7 @@ def own_rules(origin, upgrade):
     def accepting(*lines):
         s = socket.create_connection(("127.0.0.1", PORT), 5)
         listed = "".join(f"Accept: {line}\r\n" for line in lines)
-        s.sendall(f"GET /acp HTTP/1.1\r\nHost: x\r\n{listed}Acp-Connection-Id: {headers['acp-connection-id']}\r\n\r\n".encode())
+        s.sendall(f"GET /acp HTTP/1.1\r\nHost: localhost\r\n{listed}Acp-Connection-Id: {headers['acp-connection-id']}\r\n\r\n".encode())
         return s.recv(100).split()[1]
 
     check("Accept without events", accepting("application/json", "*/*"), b"406")
@@ -181,7 +190,7 @@ def main():
     # Requests sent at once are answered in order.
     s = socket.create_connection(("127.0.0.1", PORT), 5)
     body = json.dumps(INIT).encode()
-    first = f"POST /acp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+    first = f"POST /acp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
     start = time.monotonic()
     s.sendall(first.encode() + body + b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
     got = b""
@@ -243,7 +252,7 @@ def main():
     s = socket.create_connection(("127.0.0.1", PORT), 5)
     f = s.makefile("rb")
     key = base64.b64encode(os.urandom(16)).decode()
-    upgrade = f"GET /acp HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n"
+    upgrade = f"GET /acp HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n"
     s.sendall(f"{upgrade}\r\n".encode())
     head = b""
     while not head.endswith(b"\r\n\r\n"):

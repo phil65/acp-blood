@@ -13,7 +13,7 @@ test "a quiet WebSocket gets pings" {
             let r: Result<(), std.sys.IoError> = try {
                 let fd = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
                 defer std.sys.Net.close_quiet(move fd)
-                std.sys.Net.send(fd, "GET /acp HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?
+                std.sys.Net.send(fd, "GET /acp HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?
                 while std.bytes.find(got.view_of(), 0, got.len(), two) == got.len() && std.sys.Net.recv(fd, mut got)? > 0 {}
             }
             std.tasks.Task.cancel(move server)
