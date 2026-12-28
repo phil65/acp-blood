@@ -48,6 +48,15 @@ include_prereleases = true
 pin_regex = { file = "workspace.blood", pattern = 'toolchain: "([^"]+)"' }
 notes = "No compatibility before 1.0: read the release's UPGRADE.md."
 
+[[watch]]
+name = "ACP proxy chains (RFD)"
+type = "github-commits"
+repo = "agentclientprotocol/agent-client-protocol"
+branch = "main"
+paths = ["docs/rfds/proxy-chains.mdx"]
+pin = "bbf8995edd7d69dcdf907725a09708d15b29d414"
+code = ["proxy.blood"]
+
 [[tasks]]
 id = "check"
 name = "Every check, with the ACP TCK"
