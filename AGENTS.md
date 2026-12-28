@@ -33,8 +33,8 @@ It also stops at a field that is not listed although its description says that `
 
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
-| ACP v1 (unstable schema) | https://github.com/agentclientprotocol/agent-client-protocol/tree/main/schema/v1 | commit in `schema/COMMIT` (2026-12-26) | `schema/v1/` | newer commits on `schema/v1` |
-| ACP v2 (unstable schema) | https://github.com/agentclientprotocol/agent-client-protocol/tree/main/schema/v2 | commit in `schema/COMMIT` (2026-12-26) | `schema/v2/` | newer commits on `schema/v2` |
-| ACP over HTTP and WebSocket | https://agentclientprotocol.com/rfds/streamable-http-websocket-transport | the behaviour of `agent-client-protocol-http` 5.10.0 | `server.blood`, `remote.blood`, `message.blood` | newer releases of the Rust SDK |
+| ACP v1 (unstable schema) | https://github.com/agentclientprotocol/agent-client-protocol/tree/main/schema/v1 | commit in `schema/COMMIT` | `schema/v1/` | newer commits on `schema/v1` |
+| ACP v2 (unstable schema) | https://github.com/agentclientprotocol/agent-client-protocol/tree/main/schema/v2 | commit in `schema/COMMIT` | `schema/v2/` | newer commits on `schema/v2` |
+| ACP over HTTP and WebSocket | https://agentclientprotocol.com/rfds/streamable-http-websocket-transport | the behaviour of `agent-client-protocol-http` in the Rust SDK release in `.repodeck.toml` | `server.blood`, `remote.blood`, `message.blood` | newer releases of the Rust SDK |
 | Proxy chains | https://agentclientprotocol.com/rfds/proxy-chains | revision of 2026-11-01 | `proxy.blood` | the RFD's revision history |
 | MCP over ACP | https://agentclientprotocol.com/rfds/mcp-over-acp | `schema/COMMIT` | `McpAnswer` in `wire.blood` | as the schemas |
