@@ -18,7 +18,8 @@ the codec round trip (random valid values of every type), the examples over ever
 transport, the HTTP rules (`tools/http_check.py`), a proxy chain if the Rust conductor is installed, and the
 [acp-tck](https://github.com/agentclientprotocol/acp-tck) conformance kit.
 
-`.repodeck.toml` lists the upstream sources to watch (ACP schemas, Rust SDK, TCK, Blood) with their pins, for
+`.repodeck.toml` lists the upstream sources to watch (ACP schemas, Rust SDK, TCK, Blood) with their pins, and the
+recurring jobs with their steps (`[[tasks]]`, e.g. `sync-schema`: look there before a sync), for
 [repodeck](https://github.com/phil65/repodeck).
 
 ## Updating the schema
