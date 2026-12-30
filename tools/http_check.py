@@ -1,6 +1,6 @@
 """Checks what an ACP server over HTTP answers, rule by rule: `http_check.py PORT [ORIGIN]`.
 
-The rules are those of the Rust crate `agent-client-protocol-http` 5.9.0, so this also passes against
+The rules are those of the Rust crate `agent-client-protocol-http` 5.10.0, so this also passes against
 its server when that serves this repository's echo agent. With the
 ORIGIN that the server allows it also checks what only this repository's does. Only the standard
 library is needed.
@@ -203,6 +203,12 @@ def main():
     general = Events(a)
     check("events", (general.status, general.r.getheader("acp-connection-id")), (200, a))
     check("second reader", Events(a).status, 409)
+    # A repeated `initialize` stays on its connection.
+    status, headers, _ = post(INIT | {"id": "again"}, acp_connection_id=a)
+    check("repeated initialize", (status, "acp-connection-id" in headers), (202, False))
+    answer = general.next()
+    check("its answer", (answer["id"], answer["result"]["protocolVersion"]), ("again", 2))
+    check("initialize for no connection", post(INIT, acp_connection_id="x")[0], 404)
     check("new", post(call(2, "session/new", cwd="/tmp", mcpServers=[]), acp_connection_id=a)[0], 202)
     session = general.next()["result"]["sessionId"]
     text = [{"type": "text", "text": "one two"}]
