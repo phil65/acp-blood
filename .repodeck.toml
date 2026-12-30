@@ -54,7 +54,7 @@ type = "github-commits"
 repo = "agentclientprotocol/agent-client-protocol"
 branch = "main"
 paths = ["docs/rfds/proxy-chains.mdx"]
-pin = "bbf8995edd7d69dcdf907725a09708d15b29d414"
+pin = "4d2733921c2959dc5d22c777af67ee37f394c706"
 code = ["proxy.blood"]
 
 [[tasks]]

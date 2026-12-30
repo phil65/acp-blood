@@ -14,7 +14,7 @@ test "the endpoint of a URL" {
 
 @timeout(ms: 30_000)
 test "a connection may take any time" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
         let listener = http.listen_on(0x7f00_0001, 0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -27,6 +27,39 @@ test "a connection may take any time" {
                     try { let _ = c.initialize(hello)?; false } catch { acp.CallError.Refused(_) => true, acp.CallError.Closed | acp.CallError.Malformed(_) => false, std.sys.IoError { .. } => false }
                 }
                 assert got is .Ok(true)
+            }
+            std.tasks.Task.cancel(move server)
+        }
+    }
+}
+
+@timeout(ms: 30_000)
+test "initialize can be repeated until another request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        let listener = http.listen_on(0x7f00_0001, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let hello = acp.InitializeRequest { protocol_version: acp.ProtocolVersion { value: acp.VERSION }, info: acp.Implementation { name: "t", version: "1" } }
+        scope {
+            // Every answer carries how many the agent of this connection has seen.
+            let server = fork {
+                let _ = try acp.server.serve(listener, acp.server.Options {}, [2], || 0u64) { mut n, move e, mut a =>
+                    if e is .Call { id, call } {
+                        n += 1
+                        if call is .Initialize(_) { a.reply(id, acp.InitializeResponse { protocol_version: acp.ProtocolVersion { value: 2 }, info: acp.Implementation { name: "n", version: "$n" } }) }
+                        else { a.reject(id, jsonrpc.RpcError.internal_error("no")) }
+                    }
+                }
+            }
+            for scheme in ["http", "ws"] {
+                let got: Result<str, std.sys.IoError> = try connect("$scheme://127.0.0.1:$port", Options {}) { mut c =>
+                    try {
+                        let first = c.initialize(hello)?.info.version
+                        let second = c.initialize(hello)?.info.version
+                        "$first $second"
+                    } catch { acp.CallError.Refused(_) => "refused", acp.CallError.Closed => "closed", acp.CallError.Malformed(why) => why, std.sys.IoError { path, .. } => path }
+                }
+                assert got is .Ok(counts) && counts == "1 2"
             }
             std.tasks.Task.cancel(move server)
         }

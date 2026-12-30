@@ -33,12 +33,12 @@ priv fn Wire.new(move link: http.Duplex) -> Wire {
 }
 
 /// Puts back the link that [[Wire.fill]] and [[Wire.flush]] take out to use.
-priv fn Wire.put(mut w: Wire, move d: http.Duplex) needs { std.sys.Net } {
+priv fn Wire.put(mut w: Wire, move d: http.Duplex) needs { std.sys.Net, tls.Tls } {
     if std.mem.replace(mut w.link, .Some(d)) is .Some(old) { old.close() }
 }
 
 /// Reads some of what is there; the poller tells when there is more. `ended` tells whether more can come.
-pub fn Wire.fill(mut w: Wire) needs { std.sys.Net } {
+pub fn Wire.fill(mut w: Wire) needs { std.sys.Net, tls.Tls } {
     let .Some(d) = std.mem.replace(mut w.link, .None) else { return }
     // Only a little, so that one busy peer does not keep the others waiting, and because each
     // message that is taken from `input` moves the rest. TLS holds back what the poller cannot
@@ -59,7 +59,7 @@ pub fn Wire.fill(mut w: Wire) needs { std.sys.Net } {
 }
 
 /// Writes what the other side takes.
-pub fn Wire.flush(mut w: Wire) needs { std.sys.Net } {
+pub fn Wire.flush(mut w: Wire) needs { std.sys.Net, tls.Tls } {
     let .Some(d) = std.mem.replace(mut w.link, .None) else { return }
     while !w.broken && w.sent < w.output.len() {
         let (next, flow) = http.Duplex.write(move d, w.output.view_of()[w.sent..std.num.min(w.sent + READ, w.output.len())])
@@ -94,7 +94,7 @@ pub fn Wire.is_flushed(w: Wire) -> bool {
     w.output.len() == w.sent && !(w.link is .Some(d) && d.wants_write())
 }
 
-pub fn Wire.close(move w: Wire) needs { std.sys.Net } {
+pub fn Wire.close(move w: Wire) needs { std.sys.Net, tls.Tls } {
     let Wire { link, .. } = move w
     if move link is .Some(d) { d.close() }
 }
@@ -112,14 +112,14 @@ pub fn Watch.close(move w: Watch) needs { std.sys.Poll } {
 }
 
 /// Takes over a connected socket.
-pub fn Watch.adopt(mut w: Watch, move fd: std.os.Fd) -> Wire needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+pub fn Watch.adopt(mut w: Watch, move fd: std.os.Fd) -> Wire needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
     let ready = try std.sys.Net.set_nonblocking(fd, true)
     let id = http.ConnId { slot: 0, gen: 1 }
     let wire = Wire.new(http.Duplex.from_fd(id, move fd, std.bytes.Bytes.new()))
     w.enter(move wire, move ready)?
 }
 
-priv fn Watch.enter(mut w: Watch, move wire: Wire, move ready: Result<(), std.sys.IoError>) -> Wire needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn Watch.enter(mut w: Watch, move wire: Wire, move ready: Result<(), std.sys.IoError>) -> Wire needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
     wire.token = w.next
     w.next += 1
     let raw: i32 = if wire.link is .Some(d) { d.fd() } else { -1 }
@@ -143,7 +143,7 @@ pub fn Watch.listen(mut w: Watch, fd: std.os.Fd) needs { std.sys.Poll } fails { 
 pub fn Watch.waker(mut w: Watch) -> std.sys.Waker fails { std.sys.IoError } { w.poll.waker(std.sys.Token { raw: 0 })? }
 
 /// Flushes `wire` and waits for it to take the rest, if any is left.
-pub fn Watch.update(mut w: Watch, mut wire: Wire) needs { std.sys.Net, std.sys.Poll } {
+pub fn Watch.update(mut w: Watch, mut wire: Wire) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     wire.flush()
     let writing = !wire.broken && !wire.is_flushed()
     // The end of the input would be reported over and over.
@@ -160,7 +160,7 @@ pub fn Watch.update(mut w: Watch, mut wire: Wire) needs { std.sys.Net, std.sys.P
 }
 
 /// Stops waiting for `wire` and closes it.
-pub fn Watch.drop(mut w: Watch, move wire: Wire) needs { std.sys.Net, std.sys.Poll } {
+pub fn Watch.drop(mut w: Watch, move wire: Wire) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if wire.link is .Some(d) { std.sys.Poll.deregister(mut w.poll, d.fd()) ?? () }
     wire.close()
 }
@@ -183,7 +183,7 @@ pub fn after(ns: u64) -> u64 needs { std.sys.Clock } {
 /// Connects to `url`, with TLS for `https`. Every address of the host is tried in turn.
 /// `roots` are the certificates to trust instead of this machine's.
 pub fn Watch.dial(mut w: Watch, url: http.Url, timeout_ns: u64, roots: Option<tls.TrustStore>) -> Wire
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError }
 {
     let host = bare(url.host)
     let addresses: Vec<str> = try { http.HostLookup.resolve(host)? } catch { e => fail std.sys.io(.NotFound, "cannot resolve $host: $e") }
@@ -212,7 +212,7 @@ pub fn bare(host: str) -> str { if host.starts_with("[") && host.ends_with("]") 
 
 /// The TLS handshake.
 priv fn Watch.secure(mut w: Watch, move fd: std.os.Fd, host: str, deadline: u64, roots: Option<tls.TrustStore>) -> Wire
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { std.sys.IoError }
 {
     let made: Result<tls.ClientConfig, std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(fd, true)?
@@ -227,7 +227,7 @@ priv fn Watch.secure(mut w: Watch, move fd: std.os.Fd, host: str, deadline: u64,
         .Err(e) => { std.sys.Net.close(move fd) ?? (); fail e }
     }
     let seed = try { random(32)? } catch { e => { std.sys.Net.close(move fd) ?? (); fail e } }
-    let hs = tls.io.Handshake.client_manual(config, move fd, tls.array32(seed), std.sys.Clock.wall())
+    let hs = try { tls.io.Handshake.client_manual(config, move fd, tls.array32(seed), std.sys.Clock.wall())? } catch { e => fail std.sys.io(.Invalid, "TLS with $host: $e") }
     loop {
         let step = try { hs.advance()? } catch { e => fail std.sys.io(.Invalid, "TLS with $host: $e") }
         match move step {

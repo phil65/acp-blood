@@ -1,6 +1,6 @@
 /// Reaches an agent over Streamable HTTP or WebSocket. [[connect]] gives the same [[acp.Client]] as a
 /// child process does; a task of its own moves the messages. It behaves like the Rust crate
-/// `agent-client-protocol-http` 5.9.0, but speaks only HTTP/1.1.
+/// `agent-client-protocol-http` 5.10.0, but speaks only HTTP/1.1.
 namespace acp.remote
 
 pub struct Options {
@@ -20,7 +20,7 @@ const LAST_WORDS: u64 = 5_000_000_000
 /// connection. When the connection breaks, calls fail with [[acp.CallError.Closed]] and `connect`
 /// itself with the reason. `body` handles its own failures, or returns them in a `Result`.
 pub fn connect<T>(url: str, options: Options, body: (mut acp.Client) -> T) -> T
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, tls.Tls }
     fails { std.sys.IoError }
 {
     let (target, socket) = endpoint(url, options)?
@@ -195,7 +195,7 @@ priv struct Net {
 
 /// Moves messages between the client and the network until one of them ends.
 priv fn run(leaving: std.sync.Channel<Vec<u8>>, arrived: std.sync.Sink<Vec<u8>>, wakers: std.sync.Channel<std.sys.Waker>, target: http.Url, socket: bool, options: Options)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError }
 {
     // Only when this ends does the client learn that nothing more comes.
     defer std.sync.Sink.close(arrived)
@@ -263,7 +263,7 @@ priv fn Net.is_done(n: Net) -> bool {
     n.calls.is_idle() && n.answers.is_idle()
 }
 
-priv fn Net.close(move n: Net) needs { std.sys.Net, std.sys.Poll } {
+priv fn Net.close(move n: Net) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Net { watch, arrived, socket, calls, answers, readers, .. } = move n
     let Lane { wire: a, .. } = move calls
     let Lane { wire: b, .. } = move answers
@@ -275,7 +275,7 @@ priv fn Net.close(move n: Net) needs { std.sys.Net, std.sys.Poll } {
     std.sync.Sink.release(move arrived)
 }
 
-priv fn Net.flush(mut n: Net) needs { std.sys.Net, std.sys.Poll } {
+priv fn Net.flush(mut n: Net) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if n.socket.len_linear() > 0 { n.watch.update(mut n.socket[0]) }
     if n.calls.wire.len_linear() > 0 { n.watch.update(mut n.calls.wire[0]) }
     if n.answers.wire.len_linear() > 0 { n.watch.update(mut n.answers.wire[0]) }
@@ -307,7 +307,7 @@ priv fn Net.keep_cookies(mut n: Net, r: Reply) needs { std.sys.Clock } {
 
 /// Opens the WebSocket.
 priv fn Net.upgrade(mut n: Net)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError }
 {
     let key = acp.net.key()?
     let head = n.head("GET", "connection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: $key\r\n")
@@ -337,9 +337,7 @@ priv fn Net.queue(mut n: Net, line: str) needs { std.sys.Random } fails { std.sy
     let post = Post { body: line.clone(), session: .None, first: false }
     match acp.net.look(line) {
         .Request { id, method, params } => {
-            if (method == "initialize") == n.started {
-                fail std.sys.io(.Invalid, if n.started { "HTTP allows only one `initialize`" } else { "the first message must be `initialize`" })
-            }
+            if !n.started && method != "initialize" { fail std.sys.io(.Invalid, "the first message must be `initialize`") }
             post.first = !n.started
             n.started = true
             post.session = acp.net.session_of(method, params)
@@ -354,7 +352,7 @@ priv fn Net.queue(mut n: Net, line: str) needs { std.sys.Random } fails { std.sy
 
 /// Sends what can be sent now.
 priv fn Net.start(mut n: Net)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError }
 {
     if !n.answers.busy && n.answers.queue.len() > 0 && n.id.is_some() {
         let p = n.answers.queue.remove(0) ?? return
@@ -385,7 +383,7 @@ priv fn Net.reads(n: Net, session: Option<str>) -> bool {
 
 /// Sends a request, over the lane's connection if the server has kept it open.
 priv fn send(mut l: Lane, mut watch: acp.net.Watch, target: http.Url, options: Options, head: str, body: str)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError }
 {
     if l.wire.len_linear() > 0 {
         // The server may have closed it since; that is only seen by reading.
@@ -399,7 +397,7 @@ priv fn send(mut l: Lane, mut watch: acp.net.Watch, target: http.Url, options: O
     l.busy = true
 }
 
-priv fn drop(mut wires: Vec<acp.net.Wire>, mut watch: acp.net.Watch) needs { std.sys.Net, std.sys.Poll } {
+priv fn drop(mut wires: Vec<acp.net.Wire>, mut watch: acp.net.Watch) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let got = try wires.pop_linear()
     if move got is .Ok(w) { watch.drop(move w) }
 }
@@ -412,7 +410,7 @@ priv fn sendable(value: str) fails { std.sys.IoError } {
 
 /// Opens the event stream of the connection or of a session.
 priv fn Net.listen(mut n: Net, session: Option<str>)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError }
 {
     if session is .Some(s) { sendable(s)? }
     let more: str = if session is .Some(s) { "acp-session-id: $s\r\n" } else { "" }
@@ -424,7 +422,7 @@ priv fn Net.listen(mut n: Net, session: Option<str>)
 
 /// Takes what has come in on the connections in `ready`.
 priv fn Net.read(mut n: Net, ready: Vec<u64>)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError }
 {
     if n.socket.len_linear() > 0 {
         n.socket[0].fill()
@@ -474,7 +472,7 @@ priv fn Net.read(mut n: Net, ready: Vec<u64>)
 priv fn stirs(w: acp.net.Wire, ready: Vec<u64>) -> bool { w.broken || ready.contains(w.token) }
 
 /// What comes over a connection without a request is its end, or nothing that matters.
-priv fn idle(mut wires: Vec<acp.net.Wire>, mut watch: acp.net.Watch) needs { std.sys.Net, std.sys.Poll } {
+priv fn idle(mut wires: Vec<acp.net.Wire>, mut watch: acp.net.Watch) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     wires[0].fill()
     if wires[0].ended || wires[0].broken || wires[0].input.len() > 0 { drop(mut wires, mut watch) }
 }
@@ -487,7 +485,7 @@ priv fn Net.is_leaving(n: Net, session: Option<str>) -> bool {
     false
 }
 
-priv fn take(mut l: Lane) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn take(mut l: Lane) -> bool needs { std.sys.Net, tls.Tls } fails { std.sys.IoError } {
     l.wire[0].fill()
     // The server may have answered before it stopped reading, but nothing more will come.
     if l.wire[0].broken { l.wire[0].ended = true }
@@ -497,7 +495,7 @@ priv fn take(mut l: Lane) -> bool needs { std.sys.Net } fails { std.sys.IoError 
 
 /// The answer to a POST is complete.
 priv fn Net.finished(mut n: Net, call: bool)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError }
 {
     let reply = if call { std.mem.replace(mut n.calls.reply, Reply {}) } else { std.mem.replace(mut n.answers.reply, Reply {}) }
     if call { n.calls.busy = false } else { n.answers.busy = false }
@@ -507,8 +505,13 @@ priv fn Net.finished(mut n: Net, call: bool)
         if close { if call { drop(mut n.calls.wire, mut n.watch) } else { drop(mut n.answers.wire, mut n.watch) } }
         if h.status < 200 || h.status > 299 { fail reply.failure() }
     }
-    if !call || n.id.is_some() { return }
-    // That was `initialize`, the only one answered in the response itself.
+    if !call { return }
+    if n.id is .Some(ours) {
+        // Servers that know no repeated `initialize` open a connection for it, and its answer never reaches this one.
+        if reply.header("acp-connection-id") is .Some(id) && id != ours { fail std.sys.io(.Invalid, "the server takes no second `initialize`") }
+        return
+    }
+    // That was the first `initialize`, the only one answered in the response itself.
     let text = reply.body.to_str() ?? fail std.sys.io(.Invalid, "the answer to `initialize` is not UTF-8")
     let .Answer { ok, .. } = acp.net.look(text) else { fail std.sys.io(.Invalid, "the answer to `initialize` is no JSON-RPC response") }
     if ok {
@@ -522,7 +525,7 @@ priv fn Net.finished(mut n: Net, call: bool)
 
 /// Gives the client a message and follows which sessions there are.
 priv fn Net.deliver(mut n: Net, text: str)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError }
 {
     n.tell(text)
     let .Answer { id, ok, session } = acp.net.look(text) else { return }
@@ -540,7 +543,7 @@ priv fn Net.deliver(mut n: Net, text: str)
 /// No session with a stream has this ID, since a header cannot carry it.
 const ENDED: str = "\n"
 
-priv fn Net.prune(mut n: Net) needs { std.sys.Net, std.sys.Poll } {
+priv fn Net.prune(mut n: Net) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let ended = false
     for r in n.readers.view_linear() { if r.session == .Some(ENDED) { ended = true } }
     if !ended { return }
@@ -598,7 +601,7 @@ priv fn next_event(mut e: Events, mut text: std.bytes.Bytes) -> Option<str> {
 }
 
 /// Says goodbye, so that the server need not find out on its own.
-priv fn Net.farewell(mut n: Net) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError } {
+priv fn Net.farewell(mut n: Net) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError } {
     let deadline = std.sys.Clock.now() + 2_000_000_000
     if n.socket.len_linear() > 0 {
         n.frames.end(mut n.socket[0], 1000)?

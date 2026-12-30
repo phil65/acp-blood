@@ -2,7 +2,7 @@
 
 The [Agent Client Protocol](https://agentclientprotocol.com) for [Blood](https://github.com/anomalyco/blood):
 types, JSON codecs, clients, agents and proxies, in v1 and v2, over stdio, HTTP and WebSocket. An
-experiment, written against Blood 0.0.25; both Blood and ACP v2 still change.
+experiment, written against Blood 0.0.28; both Blood and ACP v2 still change.
 
 ## Install
 
@@ -11,10 +11,10 @@ In your `package.blood`, with the grants that Blood wants for what the library i
 ```blood
 deps: [Dep { name: "acp", source: .Git { url: "https://github.com/phil65/acp-blood", branch: "main" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
 grants: [
-    Grant { via: ["acp", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Grant { via: ["acp", "http", "schedule"], caps: [.Clock] }
-    Grant { via: ["acp", "tls"], caps: [.Fs] }
-    Grant { via: ["acp", "tls.io"], caps: [.Fs, .Net] }
+    Grant { source: .Blood, via: ["acp", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { source: .Blood, via: ["acp", "http", "schedule"], caps: [.Clock] }
+    Grant { source: .Blood, via: ["acp", "tls"], caps: [.Fs] }
+    Grant { source: .Blood, via: ["acp", "tls.io"], caps: [.Fs, .Net] }
 ]
 ```
 
@@ -46,6 +46,10 @@ and permission requests, for both versions and all transports.
 `acp.Client` starts an agent as a child process, and `acp.remote.connect` gives the same client for a URL.
 Typed methods such as `new_session` wait for their answer; `next` gives the events that arrive in
 between. See [`examples/ask.blood`](examples/ask.blood).
+
+A program that uses `acp.remote` provides `http.DnsLookup` and a `tls.Tls`: `tls.Unaudited` is Blood's own, and
+`tls.Disabled` allows no `https`. So it has `http` and `tls` among its own `deps`, with the `caps` of their
+grants above. Blood then wants those two grants gone.
 
 ```sh
 blood build --dev acp.echo.main -o build/echo-agent
@@ -80,7 +84,6 @@ and by hand against the server, the client and the conductor of the Rust SDK 5.1
 - A conductor. Chains need one from elsewhere.
 - MCP itself: what is inside `mcp/message` is plain JSON here.
 - Resuming a broken HTTP connection. The client reports it, and also does not follow redirects or use an HTTP proxy.
-- A second `initialize` over HTTP, which v2 allows and the Rust SDK does not support there either.
 - The agent's stderr, which the client discards.
 
 The client connects to new addresses one at a time, and moves no other messages meanwhile. Blood's TLS has had no audit.
